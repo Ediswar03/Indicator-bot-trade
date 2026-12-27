@@ -1,11 +1,11 @@
 //+------------------------------------------------------------------+
 //| FirstCandle_Gold_EMA_Rejection.mq5                               |
-//| First Candle + EMA 50/200 + Rejection (v2.00)                    |
+//| First Candle + EMA 50/200 + Rejection (v2.10)                    |
 //| XAUUSD - M5 - Separate London/NY Sessions                        |
-//| Spread/ATR Filters, Stats Dashboard & CSV Export                 |
+//| Spread/ATR/Wick/Delay Filters, Stats Dashboard & CSV Export      |
 //+------------------------------------------------------------------+
 #property copyright "Custom Trading Indicator"
-#property version   "2.00"
+#property version   "2.10"
 #property strict
 
 #property indicator_chart_window
@@ -43,11 +43,12 @@ input group "=== SESSION SETTINGS (v2) ==="
 input bool EnableLondonSession  = true;
 input int  LondonHour           = 8;
 input int  LondonMinute         = 0;
-input int  LondonDurationHours  = 12;
+input int  LondonDurationHours  = 3;
 input bool EnableNYSession      = true;
 input int  NYHour               = 15;
 input int  NYMinute             = 0;
-input int  NYDurationHours      = 8;
+input int  NYDurationHours      = 3;
+input int  ZoneStartDelayMinutes = 15;
 
 input group "=== EMA SETTINGS ==="
 input int FastEMA = 50;
@@ -60,19 +61,20 @@ input int  MaxSpreadPoints  = 60;
 input group "=== ATR VOLATILITY FILTER (v2) ==="
 input bool   UseATRFilter  = true;
 input int    ATRPeriod     = 14;
-input double MinATRPoints  = 50.0;
-input double MaxATRPoints  = 800.0;
+input double MinATRPoints  = 150.0;
+input double MaxATRPoints  = 550.0;
 
 input group "=== RISK MANAGEMENT ==="
 input double RiskReward     = 2.0;
-input double SLBufferPoints = 50.0;
-input double MinSLPoints    = 50.0;
+input double SLBufferPoints = 100.0;
+input double MinSLPoints    = 300.0;
 input double MaxSLPoints    = 3000.0;
 
 input group "=== SIGNAL FILTER ==="
-input bool EnableBuy        = true;
-input bool EnableSell       = true;
-input bool OneSignalPerZone = true;
+input bool   EnableBuy             = true;
+input bool   EnableSell            = true;
+input bool   OneSignalPerZone      = true;
+input double MinRejectionWickRatio = 0.25;
 
 input group "=== DISPLAY & DASHBOARD ==="
 input bool ShowZones               = true;
@@ -245,6 +247,7 @@ int OnInit()
       NYHour < 0 || NYHour > 23 ||
       NYMinute < 0 || NYMinute > 59 ||
       NYDurationHours <= 0 ||
+      ZoneStartDelayMinutes < 0 ||
       ATRPeriod <= 0 ||
       MinATRPoints < 0.0 ||
       MaxATRPoints < MinATRPoints ||
@@ -252,6 +255,8 @@ int OnInit()
       SLBufferPoints < 0.0 ||
       MinSLPoints <= 0.0 ||
       MaxSLPoints < MinSLPoints ||
+      MinRejectionWickRatio < 0.0 ||
+      MinRejectionWickRatio > 0.9 ||
       TradeLevelBars <= 0 ||
       DashboardRiskPct <= 0.0)
    {
@@ -287,7 +292,7 @@ int OnInit()
       return INIT_FAILED;
    }
 
-   IndicatorSetString(INDICATOR_SHORTNAME, "First Candle Gold EMA Rejection v2.00");
+   IndicatorSetString(INDICATOR_SHORTNAME, "First Candle Gold EMA Rejection v2.10");
 
    gLastCalcBarTime = 0;
    gLastBuyAlert    = 0;
@@ -571,7 +576,7 @@ void UpdateDashboard(const StatsSummary &st, int spreadPts, double atrPts)
    CreateDashRect(DashPrefix + "HDR", x, y, w, 24, C'28,44,64', C'55,70,88');
 
    CreateDashLabel(DashPrefix + "TITLE", x + 10, y + 6,
-                   "FIRST CANDLE GOLD v2.00 (" + _Symbol + ")", clrWhite, 8);
+                   "FIRST CANDLE GOLD v2.10 (" + _Symbol + ")", clrWhite, 8);
 
    string pfStr = (st.grossLossR > 0.0)
                   ? DoubleToString(st.grossWinR / st.grossLossR, 2)
@@ -844,16 +849,27 @@ void CheckSessionSignal(
    int &recCount
 )
 {
-   if(!s.active || time[i] <= s.zoneStart || time[i] >= s.zoneEnd)
+   if(!s.active ||
+      time[i] < s.zoneStart + (datetime)(ZoneStartDelayMinutes * 60) ||
+      time[i] >= s.zoneEnd)
       return;
 
    if(!filtersOK)
       return;
 
+   double barRange  = high[i] - low[i];
+   double lowerWick = MathMin(open[i], close[i]) - low[i];
+   double upperWick = high[i] - MathMax(open[i], close[i]);
+
+   bool buyWickOK  = (MinRejectionWickRatio <= 0.0) ||
+                     (barRange > 0.0 && (lowerWick / barRange) >= MinRejectionWickRatio);
+   bool sellWickOK = (MinRejectionWickRatio <= 0.0) ||
+                     (barRange > 0.0 && (upperWick / barRange) >= MinRejectionWickRatio);
+
    // BUY REJECTION
    if(!buyEmitted && EnableBuy && bullishTrend && s.floorValid &&
       low[i] <= s.floorTop && high[i] >= s.floorBottom &&
-      close[i] > open[i] && close[i] > s.floorTop &&
+      close[i] > open[i] && close[i] > s.floorTop && buyWickOK &&
       (!OneSignalPerZone || !s.buyZoneUsed))
    {
       double entry      = open[i - 1];
@@ -881,7 +897,7 @@ void CheckSessionSignal(
    // SELL REJECTION
    if(!sellEmitted && EnableSell && bearishTrend && s.upperValid &&
       high[i] >= s.upperBottom && low[i] <= s.upperTop &&
-      close[i] < open[i] && close[i] < s.upperBottom &&
+      close[i] < open[i] && close[i] < s.upperBottom && sellWickOK &&
       (!OneSignalPerZone || !s.sellZoneUsed))
    {
       double entry      = open[i - 1];

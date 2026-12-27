@@ -1,10 +1,10 @@
 //+------------------------------------------------------------------+
 //| FirstCandle_Gold_EMA_Rejection_EA.mq5                            |
-//| Companion Backtesting & Auto-Trade EA (v2.00)                    |
-//| Matches FirstCandle_Gold_EMA_Rejection v2.00 rules identically   |
+//| Companion Backtesting & Auto-Trade EA (v2.10)                    |
+//| Matches FirstCandle_Gold_EMA_Rejection v2.10 rules identically   |
 //+------------------------------------------------------------------+
 #property copyright "Custom Trading EA"
-#property version   "2.00"
+#property version   "2.10"
 #property strict
 
 #include <Trade\Trade.mqh>
@@ -22,14 +22,15 @@ enum ENUM_LOT_MODE
 //| INPUT SETTINGS                                                   |
 //+------------------------------------------------------------------+
 input group "=== SESSION SETTINGS (v2) ==="
-input bool EnableLondonSession = true;
-input int  LondonHour          = 8;
-input int  LondonMinute        = 0;
-input int  LondonDurationHours = 12;
-input bool EnableNYSession     = true;
-input int  NYHour              = 15;
-input int  NYMinute            = 0;
-input int  NYDurationHours     = 8;
+input bool EnableLondonSession   = true;
+input int  LondonHour            = 8;
+input int  LondonMinute          = 0;
+input int  LondonDurationHours   = 3;
+input bool EnableNYSession       = true;
+input int  NYHour                = 15;
+input int  NYMinute              = 0;
+input int  NYDurationHours       = 3;
+input int  ZoneStartDelayMinutes = 15;
 
 input group "=== EMA SETTINGS ==="
 input int FastEMA = 50;
@@ -42,17 +43,18 @@ input int  MaxSpreadPoints = 60;
 input group "=== ATR VOLATILITY FILTER (v2) ==="
 input bool   UseATRFilter = true;
 input int    ATRPeriod    = 14;
-input double MinATRPoints = 50.0;
-input double MaxATRPoints = 800.0;
+input double MinATRPoints = 150.0;
+input double MaxATRPoints = 550.0;
 
 input group "=== RISK & SIGNAL RULES ==="
-input double RiskReward       = 2.0;
-input double SLBufferPoints   = 50.0;
-input double MinSLPoints      = 50.0;
-input double MaxSLPoints      = 3000.0;
-input bool   EnableBuy        = true;
-input bool   EnableSell       = true;
-input bool   OneSignalPerZone = true;
+input double RiskReward            = 2.0;
+input double SLBufferPoints        = 100.0;
+input double MinSLPoints           = 300.0;
+input double MaxSLPoints           = 3000.0;
+input bool   EnableBuy             = true;
+input bool   EnableSell            = true;
+input bool   OneSignalPerZone      = true;
+input double MinRejectionWickRatio = 0.25;
 
 input group "=== MONEY MANAGEMENT ==="
 input ENUM_LOT_MODE LotMode          = LOT_RISK_PERCENT;
@@ -60,6 +62,9 @@ input double        RiskPercent      = 1.0;
 input double        FixedLot         = 0.01;
 input double        MaxLot           = 5.0;
 input int           MaxOpenPositions = 1;
+input bool          UseBreakEven     = false;
+input double        BETriggerR       = 1.2;
+input double        BEOffsetPoints   = 10.0;
 input ulong         MagicNumber      = 20260501;
 input int           SlippagePoints   = 30;
 
@@ -636,16 +641,27 @@ void EvaluateSessionBar1(
    double atrPts
 )
 {
-   if(!s.active || bar1.time <= s.zoneStart || bar1.time >= s.zoneEnd)
+   if(!s.active ||
+      bar1.time < s.zoneStart + (datetime)(ZoneStartDelayMinutes * 60) ||
+      bar1.time >= s.zoneEnd)
       return;
 
    if(!filtersOK)
       return;
 
+   double barRange  = bar1.high - bar1.low;
+   double lowerWick = MathMin(bar1.open, bar1.close) - bar1.low;
+   double upperWick = bar1.high - MathMax(bar1.open, bar1.close);
+
+   bool buyWickOK  = (MinRejectionWickRatio <= 0.0) ||
+                     (barRange > 0.0 && (lowerWick / barRange) >= MinRejectionWickRatio);
+   bool sellWickOK = (MinRejectionWickRatio <= 0.0) ||
+                     (barRange > 0.0 && (upperWick / barRange) >= MinRejectionWickRatio);
+
    // BUY REJECTION
    if(!buyEmitted && EnableBuy && bullishTrend && s.floorValid &&
       bar1.low <= s.floorTop && bar1.high >= s.floorBottom &&
-      bar1.close > bar1.open && bar1.close > s.floorTop &&
+      bar1.close > bar1.open && bar1.close > s.floorTop && buyWickOK &&
       (!OneSignalPerZone || !s.buyZoneUsed))
    {
       if(ExecuteSignal(sessTag, true, bar1.low, spreadPts, atrPts))
@@ -658,7 +674,7 @@ void EvaluateSessionBar1(
    // SELL REJECTION
    if(!sellEmitted && EnableSell && bearishTrend && s.upperValid &&
       bar1.high >= s.upperBottom && bar1.low <= s.upperTop &&
-      bar1.close < bar1.open && bar1.close < s.upperBottom &&
+      bar1.close < bar1.open && bar1.close < s.upperBottom && sellWickOK &&
       (!OneSignalPerZone || !s.sellZoneUsed))
    {
       if(ExecuteSignal(sessTag, false, bar1.high, spreadPts, atrPts))
@@ -727,7 +743,7 @@ void UpdateDashboard()
    CreateDashRect(DashPrefix + "BG", x, y, w, h, C'18,22,28', C'55,70,88');
    CreateDashRect(DashPrefix + "HDR", x, y, w, 24, C'28,44,64', C'55,70,88');
    CreateDashLabel(DashPrefix + "TITLE", x + 10, y + 6,
-                   "FIRST CANDLE GOLD EA v2.00 (" + _Symbol + ")", clrWhite, 8);
+                   "FIRST CANDLE GOLD EA v2.10 (" + _Symbol + ")", clrWhite, 8);
 
    string pfStr = (gStats.grossLoss > 0.0)
                   ? DoubleToString(gStats.grossWin / gStats.grossLoss, 2)
@@ -1066,6 +1082,7 @@ int OnInit()
       NYHour < 0 || NYHour > 23 ||
       NYMinute < 0 || NYMinute > 59 ||
       NYDurationHours <= 0 ||
+      ZoneStartDelayMinutes < 0 ||
       ATRPeriod <= 0 ||
       MinATRPoints < 0.0 ||
       MaxATRPoints < MinATRPoints ||
@@ -1073,10 +1090,14 @@ int OnInit()
       SLBufferPoints < 0.0 ||
       MinSLPoints <= 0.0 ||
       MaxSLPoints < MinSLPoints ||
+      MinRejectionWickRatio < 0.0 ||
+      MinRejectionWickRatio > 0.9 ||
       RiskPercent <= 0.0 ||
       FixedLot <= 0.0 ||
       MaxLot <= 0.0 ||
-      MaxOpenPositions <= 0)
+      MaxOpenPositions <= 0 ||
+      BETriggerR <= 0.0 ||
+      BEOffsetPoints < 0.0)
    {
       Print("FCG EA: Invalid parameters.");
       return INIT_PARAMETERS_INCORRECT;
@@ -1139,11 +1160,72 @@ void OnDeinit(const int reason)
 }
 
 //+------------------------------------------------------------------+
+//| OPTIONAL BREAK-EVEN MANAGEMENT                                   |
+//+------------------------------------------------------------------+
+void ManageBreakEven()
+{
+   if(!UseBreakEven)
+      return;
+
+   long stopsLevelPts = SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL);
+   double minStopDist = (double)stopsLevelPts * _Point;
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0)
+         continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol ||
+         (ulong)PositionGetInteger(POSITION_MAGIC) != MagicNumber)
+         continue;
+
+      long   posType   = PositionGetInteger(POSITION_TYPE);
+      double openPrice = PositionGetDouble(POSITION_PRICE_OPEN);
+      double curSL     = PositionGetDouble(POSITION_SL);
+      double curTP     = PositionGetDouble(POSITION_TP);
+
+      double initialRisk = 0.0;
+      if(curTP > 0.0 && RiskReward > 0.0)
+         initialRisk = MathAbs(curTP - openPrice) / RiskReward;
+      else if(curSL > 0.0)
+         initialRisk = MathAbs(openPrice - curSL);
+
+      if(initialRisk <= 0.0)
+         continue;
+
+      if(posType == POSITION_TYPE_BUY)
+      {
+         double targetSL = NormalizeDouble(openPrice + BEOffsetPoints * _Point, _Digits);
+         if(bid - openPrice >= initialRisk * BETriggerR &&
+            (curSL == 0.0 || curSL < targetSL - _Point * 0.5) &&
+            (minStopDist <= 0.0 || bid - targetSL >= minStopDist))
+         {
+            trade.PositionModify(ticket, targetSL, curTP);
+         }
+      }
+      else if(posType == POSITION_TYPE_SELL)
+      {
+         double targetSL = NormalizeDouble(openPrice - BEOffsetPoints * _Point, _Digits);
+         if(openPrice - ask >= initialRisk * BETriggerR &&
+            (curSL == 0.0 || curSL > targetSL + _Point * 0.5) &&
+            (minStopDist <= 0.0 || targetSL - ask >= minStopDist))
+         {
+            trade.PositionModify(ticket, targetSL, curTP);
+         }
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
 //| MAIN TICK HANDLER (NEW M5 BAR EXECUTION)                         |
 //+------------------------------------------------------------------+
 void OnTick()
 {
    UpdateDrawdown();
+   if(UseBreakEven)
+      ManageBreakEven();
 
    if(_Period != PERIOD_M5)
       return;
