@@ -1,4 +1,4 @@
-﻿# Indicator-trade
+﻿# Indicator-bot-trade
 
 Koleksi Expert Advisors (`Experts/`) dan Custom Indicators (`Indicators/`) untuk MetaTrader 5 (MQL5).
 
@@ -24,3 +24,4 @@ Koleksi Expert Advisors (`Experts/`) dan Custom Indicators (`Indicators/`) untuk
 ## Penempatan di MetaTrader 5
 - Salin isi `Experts/` ke `<DataFolder>\MQL5\Experts\`
 - Salin isi `Indicators/` ke `<DataFolder>\MQL5\Indicators\`
+
