@@ -1,0 +1,1696 @@
+//+------------------------------------------------------------------+
+//|                                             AMD_H4_Scalping.mq5  |
+//|         MTF H4 Range + M15 AMD + M5 FVG 50% CE Strict            |
+//|         EA v4.00 (MetaTrader 5 | Non-Repaint Zero-Lookahead)     |
+//|         Default: H4 Prev -> M15 AMD -> M5 FVG 50% CE Rejection   |
+//+------------------------------------------------------------------+
+#property copyright "AMD MTF (H4/M15/M5) FVG CE EA v4.00"
+#property version   "4.00"
+#property strict
+
+#include <Trade\Trade.mqh>
+#include <Canvas\Canvas.mqh>
+
+//--- Enums
+enum ENUM_AMD_ENTRY_MODE
+{
+   ENTRY_FVG_CE_STRICT = 0, // Strict: H4 Range + M15 AMD -> M5 FVG CE 50% -> Rejection
+   ENTRY_DIRECT_DIST   = 1  // Classic: H4 Range + M15 AMD -> M5 Distribution Close
+};
+
+enum ENUM_AMD_LOT_MODE
+{
+   AMD_LOT_FIXED = 0, // Fixed Lot
+   AMD_LOT_RISK  = 1  // Auto Lot (% Balance Risiko SL)
+};
+
+enum ENUM_AMD_PHASE
+{
+   PHASE_ACCUMULATION  = 0,
+   PHASE_MANIP_BUY     = 1,
+   PHASE_MANIP_SELL    = 2,
+   PHASE_FVG_WAIT_BUY  = 3,
+   PHASE_FVG_WAIT_SELL = 4,
+   PHASE_DIST_BUY      = 5,
+   PHASE_DIST_SELL     = 6
+};
+
+//--- Group 1: Timeframe & AMD Settings
+input group "=== 1. Timeframe & AMD Settings ==="
+input ENUM_AMD_ENTRY_MODE InpEntryMode         = ENTRY_FVG_CE_STRICT; // Mode Entry
+input ENUM_TIMEFRAMES     InpRangeTF           = PERIOD_H4;           // Timeframe Main Range Sebelumnya (Default: H4)
+input ENUM_TIMEFRAMES     InpAmdTF             = PERIOD_M15;          // Timeframe AMD Accumulation & Manipulation (Default: M15)
+input ENUM_TIMEFRAMES     InpEntryTF           = PERIOD_M5;           // Timeframe FVG & Entry Confirmation (Default: M5)
+input bool                InpStrictTimeframe   = false;               // Tolak Jika Chart Bukan TF Acuan
+input int                 InpAccumulationBars  = 12;                  // Jumlah Bar Accumulation di AMD TF (M15)
+input int                 InpManipValidAmdBars = 2;                   // Maks Jarak Bar AMD TF dari Manipulasi ke FVG
+input bool                InpEnableAMD         = true;                // Wajib Sweep Accumulation di AMD TF
+input bool                InpEnableRangeTF     = true;                // Wajib Sweep High/Low Main Range TF
+
+//--- Group 2: FVG (50% CE) Strict Settings
+input group "=== 2. FVG (50% CE) Strict Settings ==="
+input int                 InpMaxBarsToRetest   = 20;                  // Maks Bar Tunggu Retest CE Setelah FVG
+input double              InpMinFvgPoints      = 0.0;                 // Min Ukuran Gap FVG (Points, 0=Bebas)
+input bool                InpRequireFirstCEVisit = true;              // Hanya Terima Kunjungan Pertama ke CE 50%
+
+//--- Group 3: Session Filter (London & New York)
+input group "=== 3. Session Filter (London & New York) ==="
+input bool                InpUseSessionFilter  = true;                // Batasi Sinyal pada Sesi London / NY
+input bool                InpEnableLondon      = true;                // Aktifkan Sesi London (Server Time)
+input int                 InpLondonStartH      = 10;                  // Jam Mulai London (0-23 Server)
+input int                 InpLondonEndH        = 17;                  // Jam Selesai London (0-23 Server)
+input bool                InpEnableNewYork     = true;                // Aktifkan Sesi New York (Server Time)
+input int                 InpNYStartH          = 15;                  // Jam Mulai New York (0-23 Server)
+input int                 InpNYEndH            = 23;                  // Jam Selesai New York (0-23 Server)
+
+//--- Group 4: Signal Quality Filter (ATR & Candle)
+input group "=== 4. Signal Quality Filter (Opsional ATR) ==="
+input bool                InpUseQualityFilter  = false;               // Aktifkan Filter Kualitas ATR & Body
+input int                 InpAtrPeriod         = 14;                  // Periode ATR
+input double              InpMinCandleAtr      = 0.35;                // Min Ukuran Candle Konfirmasi (x ATR)
+input double              InpMaxCandleAtr      = 3.00;                // Maks Ukuran Candle Anti-Spike (x ATR)
+input double              InpMinBodyRatio      = 0.45;                // Min Rasio Body Candle Konfirmasi (0-1)
+input double              InpMaxSweepAtr       = 3.50;                // Maks Ukuran Candle Manipulasi (x ATR)
+
+//--- Group 5: Risk & Execution
+input group "=== 5. Risk & Execution ==="
+input bool                InpAutoTrade         = true;                // Aktifkan Auto Entry
+input double              InpRiskReward        = 2.0;                 // Risk Reward Ratio (1 : X)
+input int                 InpSLBufferPoints    = 30;                  // Buffer SL di Luar Manipulasi (Points)
+input int                 InpMinSlPoints       = 0;                   // Min Jarak SL Anti-Spread (Points, 0=Off)
+input ENUM_AMD_LOT_MODE   InpLotMode           = AMD_LOT_RISK;        // Mode Ukuran Lot
+input double              InpFixedLot          = 0.01;                // Fixed Lot (jika Mode = Fixed)
+input double              InpRiskPct           = 1.5;                 // Risiko per Trade (% Balance)
+input double              InpMaxSlBalancePct   = 0.0;                 // Skip Jika Risiko Lot Min > % Saldo (0=Off)
+input int                 InpMaxPositions      = 1;                   // Maks Posisi Searah Terbuka
+input bool                InpCloseOnOpposite   = true;                // Tutup Posisi Lawan Saat Sinyal Baru
+input int                 InpMaxSpreadPts      = 45;                  // Maksimal Spread Entry (Points, 0=Off)
+input int                 InpSlippagePts       = 30;                  // Maksimal Slippage (Points)
+input double              InpDailyMaxLossPct   = 15.0;                // Batas Rugi Harian (% Balance, 0=Off)
+input ulong               InpMagicNumber       = 202699;              // Magic Number EA (Terpisah dari Robot Tradet)
+input string              InpTradeComment      = "AMD_MTF_FVG";       // Komentar Order
+
+//--- Group 6: Signal & Alert
+input group "=== 6. Signal & Alert ==="
+input bool                InpEnableBuy         = true;                // Izinkan Sinyal BUY
+input bool                InpEnableSell        = true;                // Izinkan Sinyal SELL
+input bool                InpEnableAlerts      = true;                // Alert Popup Saat Sinyal Baru (Live)
+input bool                InpEnableSound       = true;                // Putar Suara Alert (Live)
+input string              InpSoundFile         = "alert.wav";         // File Suara Alert
+
+//--- Group 7: Visual & AMD+FVG Dashboard
+input group "=== 7. Visual & AMD+FVG Dashboard ==="
+input bool                InpShowRangeLevels   = true;                // Tampilkan Garis High / Low Range TF
+input bool                InpShowFvgZone       = true;                // Tampilkan Zona FVG & Garis CE 50%
+input bool                InpShowAccumBox      = true;                // Tampilkan Zona Kotak Accumulation
+input bool                InpShowTradeLevels   = true;                // Tampilkan Garis Entry / SL / TP
+input bool                InpShowArrows        = true;                // Tampilkan Panah BUY / SELL di Chart
+input bool                InpShowSignalLabels  = true;                // Tampilkan Label Teks Entry / SL / TP
+input int                 InpArrowOffsetPoints = 20;                  // Jarak Panah dari High/Low (Points)
+input int                 InpHistoryScanBars   = 300;                 // Jumlah Bar Histori Panah Awal di Chart
+input bool                InpShowDashboard     = true;                // Tampilkan AMD+FVG Dashboard (CCanvas)
+
+//--- Constants
+#define AMD_PREFIX      "AMD_FVG_"
+#define AMD_DASH_CANVAS "AMD_FVG_DashCanvas"
+#define DASH_W          244
+#define DASH_H          336
+
+//--- Evaluation Result Struct
+struct FvgSignalEval
+{
+   int      dir;            // 1 = BUY, -1 = SELL, 0 = NONE
+   datetime sigTime;
+   datetime fvgStartTime;
+   double   entry;
+   double   sl;
+   double   tp;
+   double   zoneUpper;
+   double   zoneLower;
+   double   cePrice;
+   double   manipHigh;
+   double   manipLow;
+   double   accHigh;
+   double   accLow;
+   double   rngHigh;
+   double   rngLow;
+   double   atr;
+   double   bodyRatio;
+   string   rejectReason;
+};
+
+//--- Globals
+CTrade   gTrade;
+CCanvas  gDashCanvas;
+bool     gDashCreated = false;
+
+int      hAtr    = INVALID_HANDLE;
+int      hH4Ema  = INVALID_HANDLE;
+int      hH1Ema  = INVALID_HANDLE;
+int      hM15Ema = INVALID_HANDLE;
+
+bool     gIsTester   = false;
+bool     gVisualOk   = true;
+double   gPoint      = 0.01;
+double   gInvPoint   = 100.0;
+int      gDigits     = 2;
+double   gMinLot     = 0.01;
+double   gMaxLot     = 100.0;
+double   gStepLot    = 0.01;
+int      gLotDigits  = 2;
+
+datetime gLastBarTime   = 0;
+double   gCurRngHigh    = 0.0;
+double   gCurRngLow     = 0.0;
+double   gCurAccHigh    = 0.0;
+double   gCurAccLow     = 0.0;
+datetime gCurAccStart   = 0;
+datetime gCurAccEnd     = 0;
+double   gLiveAtr       = 0.0;
+double   gLastBodyRatio = 0.0;
+int      gLivePhase     = PHASE_ACCUMULATION;
+int      gTrendH4       = 0;
+int      gTrendH1       = 0;
+int      gTrendM15      = 0;
+
+// Active pending FVG info (for live dashboard & chart)
+bool     gPendingFvgOk  = false;
+int      gPendingFvgDir = 0;
+datetime gPendingFvgT0  = 0;
+double   gPendingFvgHi  = 0.0;
+double   gPendingFvgLo  = 0.0;
+double   gPendingFvgCE  = 0.0;
+
+// Last confirmed signal
+int      gLastSigDir    = 0;
+datetime gLastSigTime   = 0;
+datetime gLastFvgStart  = 0;
+double   gLastEntry     = 0.0;
+double   gLastSL        = 0.0;
+double   gLastTP        = 0.0;
+double   gLastFvgHi     = 0.0;
+double   gLastFvgLo     = 0.0;
+double   gLastFvgCE     = 0.0;
+string   gLastStatus    = "Menunggu Sweep + FVG + CE 50%";
+uint     gLastDashMs    = 0;
+bool     gDashDirty     = true;
+
+//+------------------------------------------------------------------+
+//| Normalisasi Volume Lot                                           |
+//+------------------------------------------------------------------+
+double NormalizeLot(double rawLot)
+{
+   if(gStepLot <= 0.0) gStepLot = 0.01;
+   double lot = MathFloor(rawLot / gStepLot + 1e-9) * gStepLot;
+   lot = MathMax(gMinLot, MathMin(gMaxLot, lot));
+   return NormalizeDouble(lot, gLotDigits);
+}
+
+//+------------------------------------------------------------------+
+//| Helper Sesi London & New York (Waktu Server)                     |
+//+------------------------------------------------------------------+
+bool IsInHourWindow(int hour, int startH, int endH)
+{
+   int s = MathMax(0, MathMin(23, startH));
+   int e = MathMax(0, MathMin(23, endH));
+   if(s == e) return true;
+   if(s < e)  return (hour >= s && hour < e);
+   return (hour >= s || hour < e);
+}
+
+int MinutesUntilWindowEnd(int hour, int min, int endH)
+{
+   int curMin = hour * 60 + min;
+   int endMin = MathMax(0, MathMin(23, endH)) * 60;
+   if(endMin > curMin) return (endMin - curMin);
+   return (1440 - curMin + endMin);
+}
+
+bool IsSessionAllowed(datetime t)
+{
+   if(!InpUseSessionFilter) return true;
+   MqlDateTime dt;
+   TimeToStruct(t, dt);
+   bool inLdn = InpEnableLondon  && IsInHourWindow(dt.hour, InpLondonStartH, InpLondonEndH);
+   bool inNY  = InpEnableNewYork && IsInHourWindow(dt.hour, InpNYStartH,     InpNYEndH);
+   return (inLdn || inNY);
+}
+
+void GetSessionInfo(datetime t, string &sessName, string &remTxt, bool &isActive)
+{
+   MqlDateTime dt;
+   TimeToStruct(t, dt);
+   bool inLdn = InpEnableLondon  && IsInHourWindow(dt.hour, InpLondonStartH, InpLondonEndH);
+   bool inNY  = InpEnableNewYork && IsInHourWindow(dt.hour, InpNYStartH,     InpNYEndH);
+
+   if(inLdn && inNY)
+   {
+      sessName = "OVERLAP LDN+NY";
+      isActive = true;
+      int m = MinutesUntilWindowEnd(dt.hour, dt.min, InpLondonEndH);
+      remTxt = StringFormat("%dj %dm", m / 60, m % 60);
+   }
+   else if(inLdn)
+   {
+      sessName = "LONDON";
+      isActive = true;
+      int m = MinutesUntilWindowEnd(dt.hour, dt.min, InpLondonEndH);
+      remTxt = StringFormat("%dj %dm", m / 60, m % 60);
+   }
+   else if(inNY)
+   {
+      sessName = "NEW YORK";
+      isActive = true;
+      int m = MinutesUntilWindowEnd(dt.hour, dt.min, InpNYEndH);
+      remTxt = StringFormat("%dj %dm", m / 60, m % 60);
+   }
+   else
+   {
+      sessName = InpUseSessionFilter ? "OFF-SESSION" : "24H (FILTER OFF)";
+      isActive = !InpUseSessionFilter;
+      remTxt   = InpUseSessionFilter ? "WAIT" : "ALL";
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Format Nama Pendek Timeframe                                     |
+//+------------------------------------------------------------------+
+string FormatTfShort(ENUM_TIMEFRAMES tf)
+{
+   switch(tf)
+   {
+      case PERIOD_M1:  return "M1";
+      case PERIOD_M2:  return "M2";
+      case PERIOD_M3:  return "M3";
+      case PERIOD_M5:  return "M5";
+      case PERIOD_M10: return "M10";
+      case PERIOD_M15: return "M15";
+      case PERIOD_M30: return "M30";
+      case PERIOD_H1:  return "H1";
+      case PERIOD_H2:  return "H2";
+      case PERIOD_H4:  return "H4";
+      case PERIOD_D1:  return "D1";
+      case PERIOD_W1:  return "W1";
+      case PERIOD_MN1: return "MN1";
+      default:
+      {
+         string s = EnumToString(tf);
+         StringReplace(s, "PERIOD_", "");
+         return s;
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Ambil Range High & Low Candle Range TF Sebelumnya (Sudah Tutup)  |
+//+------------------------------------------------------------------+
+bool GetPreviousRange(datetime candleTime, double &rngHigh, double &rngLow)
+{
+   int shift = iBarShift(_Symbol, InpRangeTF, candleTime, false);
+   if(shift < 0) return false;
+   int prevShift = shift + 1;
+   if(Bars(_Symbol, InpRangeTF) <= prevShift) return false;
+
+   rngHigh = iHigh(_Symbol, InpRangeTF, prevShift);
+   rngLow  = iLow(_Symbol,  InpRangeTF, prevShift);
+   return (rngHigh > rngLow && rngLow > 0.0);
+}
+
+//+------------------------------------------------------------------+
+//| Update Trend HTF Display (H4 / H1 / M15 vs EMA 20)               |
+//+------------------------------------------------------------------+
+int CalcHtfDir(ENUM_TIMEFRAMES tf, int handle)
+{
+   if(handle == INVALID_HANDLE) return 0;
+   double buf[1];
+   if(CopyBuffer(handle, 0, 1, 1, buf) != 1 || buf[0] <= 0.0 || buf[0] == EMPTY_VALUE)
+      return 0;
+   double c = iClose(_Symbol, tf, 1);
+   if(c <= 0.0) return 0;
+   return (c > buf[0]) ? 1 : ((c < buf[0]) ? -1 : 0);
+}
+
+void RefreshHtfDisplay()
+{
+   if(!gVisualOk) return;
+   gTrendH4  = CalcHtfDir(PERIOD_H4,  hH4Ema);
+   gTrendH1  = CalcHtfDir(PERIOD_H1,  hH1Ema);
+   gTrendM15 = CalcHtfDir(PERIOD_M15, hM15Ema);
+}
+
+//+------------------------------------------------------------------+
+//| Helper Gambar Garis, Teks, Zona FVG, Kotak Accum & Panah         |
+//+------------------------------------------------------------------+
+void DrawHLine(const string name, double price, color lineColor, ENUM_LINE_STYLE style, int width)
+{
+   if(ObjectFind(0, name) < 0)
+      ObjectCreate(0, name, OBJ_HLINE, 0, 0, price);
+
+   ObjectSetDouble(0, name, OBJPROP_PRICE, price);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, lineColor);
+   ObjectSetInteger(0, name, OBJPROP_STYLE, style);
+   ObjectSetInteger(0, name, OBJPROP_WIDTH, width);
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, name, OBJPROP_BACK, true);
+}
+
+void DrawTextLabel(const string name, datetime candleTime, double price, const string message, color textColor)
+{
+   ObjectDelete(0, name);
+   if(!ObjectCreate(0, name, OBJ_TEXT, 0, candleTime, price)) return;
+
+   ObjectSetString(0, name, OBJPROP_TEXT, message);
+   ObjectSetString(0, name, OBJPROP_FONT, "Arial");
+   ObjectSetInteger(0, name, OBJPROP_FONTSIZE, 9);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, textColor);
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+}
+
+void DrawRangeLevels(double rngHigh, double rngLow)
+{
+   if(!gVisualOk || !InpShowRangeLevels || rngHigh <= 0.0 || rngLow <= 0.0) return;
+   DrawHLine(AMD_PREFIX + "RANGE_HIGH", rngHigh, clrDodgerBlue, STYLE_DASH, 1);
+   DrawHLine(AMD_PREFIX + "RANGE_LOW",  rngLow,  clrDodgerBlue, STYLE_DASH, 1);
+}
+
+void DrawFvgZone(datetime tStart, datetime tEnd, double zoneUpper, double zoneLower, bool bullish)
+{
+   string rectName = AMD_PREFIX + "FVG_ZONE";
+   string ceName   = AMD_PREFIX + "FVG_CE";
+   if(!gVisualOk || !InpShowFvgZone || tStart == 0 || tEnd == 0 || zoneUpper <= zoneLower)
+   {
+      ObjectDelete(0, rectName);
+      ObjectDelete(0, ceName);
+      return;
+   }
+
+   if(ObjectFind(0, rectName) < 0)
+      ObjectCreate(0, rectName, OBJ_RECTANGLE, 0, tStart, zoneUpper, tEnd, zoneLower);
+
+   ObjectSetInteger(0, rectName, OBJPROP_TIME,  0, tStart);
+   ObjectSetDouble(0,  rectName, OBJPROP_PRICE, 0, zoneUpper);
+   ObjectSetInteger(0, rectName, OBJPROP_TIME,  1, tEnd);
+   ObjectSetDouble(0,  rectName, OBJPROP_PRICE, 1, zoneLower);
+   ObjectSetInteger(0, rectName, OBJPROP_COLOR, bullish ? clrDarkGreen : clrMaroon);
+   ObjectSetInteger(0, rectName, OBJPROP_FILL,  true);
+   ObjectSetInteger(0, rectName, OBJPROP_BACK,  true);
+   ObjectSetInteger(0, rectName, OBJPROP_SELECTABLE, false);
+
+   double ce = (zoneUpper + zoneLower) * 0.5;
+   DrawHLine(ceName, ce, clrGold, STYLE_DOT, 1);
+}
+
+void DrawAccumulationBox(datetime tStart, datetime tEnd, double hi, double lo)
+{
+   string name = AMD_PREFIX + "ACCUM_BOX";
+   if(!gVisualOk || !InpShowAccumBox || tStart == 0 || tEnd == 0 || hi <= lo)
+   {
+      ObjectDelete(0, name);
+      return;
+   }
+   if(ObjectFind(0, name) < 0)
+      ObjectCreate(0, name, OBJ_RECTANGLE, 0, tStart, hi, tEnd, lo);
+
+   ObjectSetInteger(0, name, OBJPROP_TIME,  0, tStart);
+   ObjectSetDouble(0,  name, OBJPROP_PRICE, 0, hi);
+   ObjectSetInteger(0, name, OBJPROP_TIME,  1, tEnd);
+   ObjectSetDouble(0,  name, OBJPROP_PRICE, 1, lo);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, C'235,179,40');
+   ObjectSetInteger(0, name, OBJPROP_STYLE, STYLE_DOT);
+   ObjectSetInteger(0, name, OBJPROP_WIDTH, 1);
+   ObjectSetInteger(0, name, OBJPROP_FILL,  false);
+   ObjectSetInteger(0, name, OBJPROP_BACK,  true);
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+}
+
+void DrawSignalArrow(datetime t, double price, bool isBuy)
+{
+   if(!gVisualOk || !InpShowArrows) return;
+   string name = AMD_PREFIX + (isBuy ? "BUY_" : "SELL_") + IntegerToString((long)t);
+   ObjectDelete(0, name);
+   if(!ObjectCreate(0, name, (isBuy ? OBJ_ARROW_BUY : OBJ_ARROW_SELL), 0, t, price)) return;
+
+   ObjectSetInteger(0, name, OBJPROP_COLOR, isBuy ? clrLime : clrRed);
+   ObjectSetInteger(0, name, OBJPROP_WIDTH, 2);
+   ObjectSetInteger(0, name, OBJPROP_ANCHOR, isBuy ? ANCHOR_TOP : ANCHOR_BOTTOM);
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+}
+
+void DrawTradeLevels(datetime signalTime, double entry, double sl, double tp, bool isBuy)
+{
+   if(!gVisualOk || !InpShowTradeLevels || entry <= 0.0) return;
+
+   DrawHLine(AMD_PREFIX + "ENTRY", entry, clrWhite, STYLE_SOLID, 2);
+   DrawHLine(AMD_PREFIX + "SL",    sl,    clrRed,   STYLE_DASH,  2);
+   DrawHLine(AMD_PREFIX + "TP",    tp,    clrLime,  STYLE_DASH,  2);
+
+   if(InpShowSignalLabels)
+   {
+      DrawTextLabel(AMD_PREFIX + "ENTRY_TEXT", signalTime, entry, isBuy ? "BUY ENTRY (CE)" : "SELL ENTRY (CE)", clrWhite);
+      DrawTextLabel(AMD_PREFIX + "SL_TEXT",    signalTime, sl,    "STOP LOSS", clrRed);
+      DrawTextLabel(AMD_PREFIX + "TP_TEXT",    signalTime, tp,
+                    "TAKE PROFIT RR 1:" + DoubleToString(InpRiskReward, 1), clrLime);
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Cek Manipulasi AMD pada TF InpAmdTF (Zero Lookahead)             |
+//+------------------------------------------------------------------+
+bool GetAmdManipulationAtShift(int mShift, bool wantBuy,
+                               double &mHigh, double &mLow, double &mClose, datetime &mTime,
+                               double &accHigh, double &accLow, double &rngHigh, double &rngLow)
+{
+   if(mShift < 0) return false;
+   if(Bars(_Symbol, InpAmdTF) <= mShift + InpAccumulationBars) return false;
+
+   mTime  = iTime(_Symbol,  InpAmdTF, mShift);
+   mHigh  = iHigh(_Symbol,  InpAmdTF, mShift);
+   mLow   = iLow(_Symbol,   InpAmdTF, mShift);
+   mClose = iClose(_Symbol, InpAmdTF, mShift);
+   if(mTime <= 0 || mHigh <= 0.0 || mLow <= 0.0) return false;
+
+   rngHigh = 0.0;
+   rngLow  = 0.0;
+   bool hasRange = GetPreviousRange(mTime, rngHigh, rngLow);
+   if(InpEnableRangeTF && !hasRange) return false;
+
+   accHigh = -DBL_MAX;
+   accLow  = DBL_MAX;
+   for(int k = mShift + 1; k <= mShift + InpAccumulationBars; k++)
+   {
+      double kh = iHigh(_Symbol, InpAmdTF, k);
+      double kl = iLow(_Symbol,  InpAmdTF, k);
+      if(kh > accHigh) accHigh = kh;
+      if(kl < accLow)  accLow  = kl;
+   }
+   if(accHigh <= -DBL_MAX || accLow >= DBL_MAX) return false;
+
+   if(!(InpEnableAMD || InpEnableRangeTF)) return false;
+
+   if(wantBuy)
+   {
+      bool sweepAcc = (!InpEnableAMD)     || (mLow < accLow && mClose > accLow);
+      bool sweepRng = (!InpEnableRangeTF) || (mLow < rngLow && mClose > rngLow);
+      return (sweepAcc && sweepRng);
+   }
+   else
+   {
+      bool sweepAcc = (!InpEnableAMD)     || (mHigh > accHigh && mClose < accHigh);
+      bool sweepRng = (!InpEnableRangeTF) || (mHigh > rngHigh && mClose < rngHigh);
+      return (sweepAcc && sweepRng);
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Validasi Filter Kualitas ATR & Candle Konfirmasi                 |
+//+------------------------------------------------------------------+
+bool CheckQualityOk(int sigIdx, double manipRange, double atr,
+                    const double &open[], const double &high[], const double &low[], const double &close[],
+                    double &bodyRatioOut, string &rejectOut)
+{
+   double cRange = MathMax(gPoint, high[sigIdx] - low[sigIdx]);
+   double cBody  = MathAbs(close[sigIdx] - open[sigIdx]);
+   double mRange = MathMax(gPoint, manipRange);
+   bodyRatioOut  = cBody / cRange;
+   rejectOut     = "";
+
+   if(!InpUseQualityFilter || atr <= 0.0) return true;
+
+   if(cRange < InpMinCandleAtr * atr) { rejectOut = "Candle Kecil (<ATR)"; return false; }
+   if(cRange > InpMaxCandleAtr * atr) { rejectOut = "Spike Besar (>ATR)";  return false; }
+   if(mRange > InpMaxSweepAtr  * atr) { rejectOut = "Sweep Lebar (>ATR)";  return false; }
+   if(bodyRatioOut < InpMinBodyRatio) { rejectOut = StringFormat("Body Lemah %.0f%%", bodyRatioOut * 100.0); return false; }
+   return true;
+}
+
+//+------------------------------------------------------------------+
+//| CEK SETUP BULLISH MTF: H4 Range + M15 AMD + M5 FVG CE Rejection  |
+//+------------------------------------------------------------------+
+bool CheckBullishFvgSetup(int signalIndex, int fvgIndex, int total,
+                          const datetime &time[], const double &open[], const double &high[],
+                          const double &low[], const double &close[], double atr,
+                          FvgSignalEval &out)
+{
+   if(fvgIndex + 2 >= total || signalIndex < 1) return false;
+
+   // 1. Validasi geometri M5 FVG & displacement bullish
+   int dispIdx = fvgIndex + 1;
+   if(close[dispIdx] <= open[dispIdx]) return false;
+
+   double zLower = high[fvgIndex + 2];
+   double zUpper = low[fvgIndex];
+   if(zUpper <= zLower) return false;
+   if((zUpper - zLower) * gInvPoint < InpMinFvgPoints) return false;
+
+   double ce = (zUpper + zLower) * 0.5;
+
+   // 2. Hanya kunjungan pertama ke CE 50%
+   if(InpRequireFirstCEVisit)
+   {
+      for(int j = fvgIndex - 1; j > signalIndex; j--)
+         if(low[j] <= ce) return false;
+   }
+
+   // 3. Rejection bullish M5 di CE 50%
+   bool touchesCE     = (low[signalIndex] <= ce && low[signalIndex] > zLower);
+   bool bullRejection = (close[signalIndex] > open[signalIndex] && close[signalIndex] > ce);
+   if(!touchesCE || !bullRejection) return false;
+
+   // 4. Cari manipulasi bullish M15 (closed, zero lookahead)
+   int amdSec   = PeriodSeconds(InpAmdTF);
+   int entrySec = PeriodSeconds(_Period);
+   if(amdSec <= 0 || entrySec <= 0) return false;
+
+   datetime fvgCloseTime = time[fvgIndex] + entrySec;
+   int amdAtFvg = iBarShift(_Symbol, InpAmdTF, time[fvgIndex], false);
+   if(amdAtFvg < 0) return false;
+
+   for(int mOff = 0; mOff <= InpManipValidAmdBars; mOff++)
+   {
+      int mShift = amdAtFvg + mOff;
+      datetime mTime = iTime(_Symbol, InpAmdTF, mShift);
+      if(mTime <= 0) continue;
+
+      datetime mCloseTime = mTime + amdSec;
+      if(mCloseTime > fvgCloseTime)       continue;
+      if(mCloseTime > time[signalIndex])  continue;
+      if(mTime > time[dispIdx])           continue;
+
+      double mHigh = 0.0, mLow = 0.0, mClose = 0.0;
+      double accHigh = 0.0, accLow = 0.0, rngHigh = 0.0, rngLow = 0.0;
+      if(!GetAmdManipulationAtShift(mShift, true, mHigh, mLow, mClose, mTime, accHigh, accLow, rngHigh, rngLow))
+         continue;
+
+      // Validasi break displacement
+      bool dispBreak = (time[dispIdx] >= mCloseTime)
+                       ? (close[dispIdx] > mHigh || close[fvgIndex] > mHigh)
+                       : (close[dispIdx] > high[fvgIndex + 2]);
+      if(!dispBreak) continue;
+
+      // Guard invalidasi manipulasi
+      if(low[signalIndex] <= mLow) continue;
+      bool invalidated = false;
+      for(int j = fvgIndex - 1; j > signalIndex; j--)
+         if(low[j] < mLow) { invalidated = true; break; }
+      if(invalidated) continue;
+
+      double entry = close[signalIndex];
+      double sl    = mLow - InpSLBufferPoints * gPoint;
+      double risk  = entry - sl;
+      if(risk <= 0.0) continue;
+      if(InpMinSlPoints > 0 && risk * gInvPoint < InpMinSlPoints)
+      {
+         out.rejectReason = StringFormat("BUY SL Kecil (%.0fp<%dp)", risk * gInvPoint, InpMinSlPoints);
+         continue;
+      }
+
+      double bodyR = 0.0;
+      string rej   = "";
+      if(!CheckQualityOk(signalIndex, mHigh - mLow, atr, open, high, low, close, bodyR, rej))
+      {
+         out.rejectReason = "BUY " + rej;
+         continue;
+      }
+
+      out.dir          = 1;
+      out.sigTime      = time[signalIndex];
+      out.fvgStartTime = time[fvgIndex + 2];
+      out.entry        = entry;
+      out.sl           = sl;
+      out.tp           = entry + risk * InpRiskReward;
+      out.zoneUpper    = zUpper;
+      out.zoneLower    = zLower;
+      out.cePrice      = ce;
+      out.manipHigh    = mHigh;
+      out.manipLow     = mLow;
+      out.accHigh      = accHigh;
+      out.accLow       = accLow;
+      out.rngHigh      = rngHigh;
+      out.rngLow       = rngLow;
+      out.atr          = atr;
+      out.bodyRatio    = bodyR;
+      return true;
+   }
+   return false;
+}
+
+//+------------------------------------------------------------------+
+//| CEK SETUP BEARISH MTF: H4 Range + M15 AMD + M5 FVG CE Rejection  |
+//+------------------------------------------------------------------+
+bool CheckBearishFvgSetup(int signalIndex, int fvgIndex, int total,
+                          const datetime &time[], const double &open[], const double &high[],
+                          const double &low[], const double &close[], double atr,
+                          FvgSignalEval &out)
+{
+   if(fvgIndex + 2 >= total || signalIndex < 1) return false;
+
+   // 1. Validasi geometri M5 FVG & displacement bearish
+   int dispIdx = fvgIndex + 1;
+   if(close[dispIdx] >= open[dispIdx]) return false;
+
+   double zLower = high[fvgIndex];
+   double zUpper = low[fvgIndex + 2];
+   if(zUpper <= zLower) return false;
+   if((zUpper - zLower) * gInvPoint < InpMinFvgPoints) return false;
+
+   double ce = (zUpper + zLower) * 0.5;
+
+   // 2. Hanya kunjungan pertama ke CE 50%
+   if(InpRequireFirstCEVisit)
+   {
+      for(int j = fvgIndex - 1; j > signalIndex; j--)
+         if(high[j] >= ce) return false;
+   }
+
+   // 3. Rejection bearish M5 di CE 50%
+   bool touchesCE     = (high[signalIndex] >= ce && high[signalIndex] < zUpper);
+   bool bearRejection = (close[signalIndex] < open[signalIndex] && close[signalIndex] < ce);
+   if(!touchesCE || !bearRejection) return false;
+
+   // 4. Cari manipulasi bearish M15 (closed, zero lookahead)
+   int amdSec   = PeriodSeconds(InpAmdTF);
+   int entrySec = PeriodSeconds(_Period);
+   if(amdSec <= 0 || entrySec <= 0) return false;
+
+   datetime fvgCloseTime = time[fvgIndex] + entrySec;
+   int amdAtFvg = iBarShift(_Symbol, InpAmdTF, time[fvgIndex], false);
+   if(amdAtFvg < 0) return false;
+
+   for(int mOff = 0; mOff <= InpManipValidAmdBars; mOff++)
+   {
+      int mShift = amdAtFvg + mOff;
+      datetime mTime = iTime(_Symbol, InpAmdTF, mShift);
+      if(mTime <= 0) continue;
+
+      datetime mCloseTime = mTime + amdSec;
+      if(mCloseTime > fvgCloseTime)       continue;
+      if(mCloseTime > time[signalIndex])  continue;
+      if(mTime > time[dispIdx])           continue;
+
+      double mHigh = 0.0, mLow = 0.0, mClose = 0.0;
+      double accHigh = 0.0, accLow = 0.0, rngHigh = 0.0, rngLow = 0.0;
+      if(!GetAmdManipulationAtShift(mShift, false, mHigh, mLow, mClose, mTime, accHigh, accLow, rngHigh, rngLow))
+         continue;
+
+      // Validasi break displacement
+      bool dispBreak = (time[dispIdx] >= mCloseTime)
+                       ? (close[dispIdx] < mLow || close[fvgIndex] < mLow)
+                       : (close[dispIdx] < low[fvgIndex + 2]);
+      if(!dispBreak) continue;
+
+      // Guard invalidasi manipulasi
+      if(high[signalIndex] >= mHigh) continue;
+      bool invalidated = false;
+      for(int j = fvgIndex - 1; j > signalIndex; j--)
+         if(high[j] > mHigh) { invalidated = true; break; }
+      if(invalidated) continue;
+
+      double entry = close[signalIndex];
+      double sl    = mHigh + InpSLBufferPoints * gPoint;
+      double risk  = sl - entry;
+      if(risk <= 0.0) continue;
+      if(InpMinSlPoints > 0 && risk * gInvPoint < InpMinSlPoints)
+      {
+         out.rejectReason = StringFormat("SELL SL Kecil (%.0fp<%dp)", risk * gInvPoint, InpMinSlPoints);
+         continue;
+      }
+
+      double bodyR = 0.0;
+      string rej   = "";
+      if(!CheckQualityOk(signalIndex, mHigh - mLow, atr, open, high, low, close, bodyR, rej))
+      {
+         out.rejectReason = "SELL " + rej;
+         continue;
+      }
+
+      out.dir          = -1;
+      out.sigTime      = time[signalIndex];
+      out.fvgStartTime = time[fvgIndex + 2];
+      out.entry        = entry;
+      out.sl           = sl;
+      out.tp           = entry - risk * InpRiskReward;
+      out.zoneUpper    = zUpper;
+      out.zoneLower    = zLower;
+      out.cePrice      = ce;
+      out.manipHigh    = mHigh;
+      out.manipLow     = mLow;
+      out.accHigh      = accHigh;
+      out.accLow       = accLow;
+      out.rngHigh      = rngHigh;
+      out.rngLow       = rngLow;
+      out.atr          = atr;
+      out.bodyRatio    = bodyR;
+      return true;
+   }
+   return false;
+}
+
+//+------------------------------------------------------------------+
+//| Mode Klasik MTF: Direct Distribution (Tanpa Tunggu FVG CE)       |
+//+------------------------------------------------------------------+
+bool CheckDirectDistSetup(int signalIndex, int total,
+                          const datetime &time[], const double &open[], const double &high[],
+                          const double &low[], const double &close[], double atr,
+                          FvgSignalEval &out)
+{
+   if(signalIndex < 1 || signalIndex >= total) return false;
+   int amdSec = PeriodSeconds(InpAmdTF);
+   if(amdSec <= 0) return false;
+
+   int amdAtSig = iBarShift(_Symbol, InpAmdTF, time[signalIndex], false);
+   if(amdAtSig < 0) return false;
+
+   string lastReject = "";
+   for(int mOff = 0; mOff <= InpManipValidAmdBars; mOff++)
+   {
+      int mShift = amdAtSig + mOff;
+      datetime mTime = iTime(_Symbol, InpAmdTF, mShift);
+      if(mTime <= 0) continue;
+
+      datetime mCloseTime = mTime + amdSec;
+      if(mCloseTime > time[signalIndex]) continue;
+      if(mCloseTime < time[signalIndex] - InpManipValidAmdBars * amdSec) break;
+
+      double mHigh = 0.0, mLow = 0.0, mClose = 0.0;
+      double accHigh = 0.0, accLow = 0.0, rngHigh = 0.0, rngLow = 0.0;
+
+      int dir = 0;
+      if(InpEnableBuy && GetAmdManipulationAtShift(mShift, true, mHigh, mLow, mClose, mTime, accHigh, accLow, rngHigh, rngLow)
+         && close[signalIndex] > open[signalIndex] && close[signalIndex] > mHigh && low[signalIndex] > mLow)
+      {
+         dir = 1;
+      }
+      else if(InpEnableSell && GetAmdManipulationAtShift(mShift, false, mHigh, mLow, mClose, mTime, accHigh, accLow, rngHigh, rngLow)
+              && close[signalIndex] < open[signalIndex] && close[signalIndex] < mLow && high[signalIndex] < mHigh)
+      {
+         dir = -1;
+      }
+      if(dir == 0) continue;
+
+      double entry = close[signalIndex];
+      double sl    = (dir == 1) ? (mLow - InpSLBufferPoints * gPoint)
+                                : (mHigh + InpSLBufferPoints * gPoint);
+      double risk  = (dir == 1) ? (entry - sl) : (sl - entry);
+      if(risk <= 0.0) continue;
+      if(InpMinSlPoints > 0 && risk * gInvPoint < InpMinSlPoints)
+      {
+         lastReject = StringFormat("%s SL Kecil (%.0fp<%dp)", (dir == 1 ? "BUY" : "SELL"), risk * gInvPoint, InpMinSlPoints);
+         continue;
+      }
+
+      double bodyR = 0.0;
+      string rej   = "";
+      if(!CheckQualityOk(signalIndex, mHigh - mLow, atr, open, high, low, close, bodyR, rej))
+      {
+         lastReject = (dir == 1 ? "BUY " : "SELL ") + rej;
+         continue;
+      }
+
+      out.dir       = dir;
+      out.sigTime   = time[signalIndex];
+      out.entry     = entry;
+      out.sl        = sl;
+      out.tp        = (dir == 1) ? (entry + risk * InpRiskReward) : (entry - risk * InpRiskReward);
+      out.manipHigh = mHigh;
+      out.manipLow  = mLow;
+      out.accHigh   = accHigh;
+      out.accLow    = accLow;
+      out.rngHigh   = rngHigh;
+      out.rngLow    = rngLow;
+      out.atr       = atr;
+      out.bodyRatio = bodyR;
+      return true;
+   }
+   out.rejectReason = lastReject;
+   return false;
+}
+
+//+------------------------------------------------------------------+
+//| Evaluasi Satu Bar Sinyal (i >= 1) pada Array OHLC                |
+//+------------------------------------------------------------------+
+bool EvaluateSignalAtIndex(int i, int total,
+                           const datetime &time[], const double &open[], const double &high[],
+                           const double &low[], const double &close[], double atr,
+                           FvgSignalEval &out)
+{
+   ZeroMemory(out);
+   if(i < 1 || i >= total) return false;
+
+   if(!IsSessionAllowed(time[i]))
+      return false;
+
+   if(InpEntryMode == ENTRY_DIRECT_DIST)
+      return CheckDirectDistSetup(i, total, time, open, high, low, close, atr, out);
+
+   string lastReject = "";
+   int maxFvgIdx = MathMin(i + InpMaxBarsToRetest, total - 4);
+   for(int f = i + 1; f <= maxFvgIdx; f++)
+   {
+      if(InpEnableBuy)
+      {
+         out.rejectReason = "";
+         if(CheckBullishFvgSetup(i, f, total, time, open, high, low, close, atr, out))
+            return true;
+         if(out.rejectReason != "") lastReject = out.rejectReason;
+      }
+      if(InpEnableSell)
+      {
+         out.rejectReason = "";
+         if(CheckBearishFvgSetup(i, f, total, time, open, high, low, close, atr, out))
+            return true;
+         if(out.rejectReason != "") lastReject = out.rejectReason;
+      }
+   }
+   out.rejectReason = lastReject;
+   return false;
+}
+
+//+------------------------------------------------------------------+
+//| Deteksi Fase AMD (M15) + Pending FVG (M5) Real-Time              |
+//+------------------------------------------------------------------+
+void UpdateLivePhaseAndZones()
+{
+   int need = InpMaxBarsToRetest + 6;
+   if(iBars(_Symbol, _Period) < need) return;
+
+   datetime tm[];
+   double op[], hi[], lo[], cl[];
+   ArraySetAsSeries(tm, true);
+   ArraySetAsSeries(op, true);
+   ArraySetAsSeries(hi, true);
+   ArraySetAsSeries(lo, true);
+   ArraySetAsSeries(cl, true);
+   if(CopyTime(_Symbol,  _Period, 0, need, tm) < need) return;
+   if(CopyOpen(_Symbol,  _Period, 0, need, op) < need) return;
+   if(CopyHigh(_Symbol,  _Period, 0, need, hi) < need) return;
+   if(CopyLow(_Symbol,   _Period, 0, need, lo) < need) return;
+   if(CopyClose(_Symbol, _Period, 0, need, cl) < need) return;
+
+   // Update Accumulation Box dari InpAmdTF (M15)
+   double accH = -DBL_MAX, accL = DBL_MAX;
+   int amdBars = iBars(_Symbol, InpAmdTF);
+   if(amdBars > InpAccumulationBars + 2)
+   {
+      for(int j = 2; j <= InpAccumulationBars + 1; j++)
+      {
+         double kh = iHigh(_Symbol, InpAmdTF, j);
+         double kl = iLow(_Symbol,  InpAmdTF, j);
+         if(kh > accH) accH = kh;
+         if(kl < accL) accL = kl;
+      }
+      gCurAccHigh  = accH;
+      gCurAccLow   = accL;
+      gCurAccStart = iTime(_Symbol, InpAmdTF, InpAccumulationBars + 1);
+      gCurAccEnd   = iTime(_Symbol, InpAmdTF, 2);
+   }
+
+   double rngH = 0.0, rngL = 0.0;
+   if(GetPreviousRange(tm[0], rngH, rngL))
+   {
+      gCurRngHigh = rngH;
+      gCurRngLow  = rngL;
+   }
+
+   int amdSec   = PeriodSeconds(InpAmdTF);
+   int entrySec = PeriodSeconds(_Period);
+
+   // Cek apakah ada FVG M5 aktif pasca sweep M15 yang menunggu sentuhan CE 50%
+   gPendingFvgOk = false;
+   if(InpEntryMode == ENTRY_FVG_CE_STRICT && amdSec > 0 && entrySec > 0)
+   {
+      for(int f = 1; f <= InpMaxBarsToRetest && (f + 2) < need; f++)
+      {
+         int disp = f + 1;
+         datetime fvgCloseTime = tm[f] + entrySec;
+         int amdAtFvg = iBarShift(_Symbol, InpAmdTF, tm[f], false);
+         if(amdAtFvg < 0) continue;
+
+         // Pending Bullish FVG M5
+         if(InpEnableBuy && cl[disp] > op[disp] && lo[f] > hi[f + 2]
+            && ((lo[f] - hi[f + 2]) * gInvPoint >= InpMinFvgPoints))
+         {
+            double zL = hi[f + 2], zU = lo[f], ce = (zU + zL) * 0.5;
+            bool touched = false;
+            for(int j = f - 1; j >= 1; j--)
+               if(lo[j] <= ce) { touched = true; break; }
+            if(!touched)
+            {
+               for(int mOff = 0; mOff <= InpManipValidAmdBars; mOff++)
+               {
+                  int mShift = amdAtFvg + mOff;
+                  datetime mTime = iTime(_Symbol, InpAmdTF, mShift);
+                  if(mTime <= 0) continue;
+                  datetime mCloseTime = mTime + amdSec;
+                  if(mCloseTime > fvgCloseTime || mCloseTime > tm[0] || mTime > tm[disp]) continue;
+
+                  double mH = 0.0, mL = 0.0, mC = 0.0, aH = 0.0, aL = 0.0, rH = 0.0, rL = 0.0;
+                  if(!GetAmdManipulationAtShift(mShift, true, mH, mL, mC, mTime, aH, aL, rH, rL))
+                     continue;
+                  bool dispBreak = (tm[disp] >= mCloseTime)
+                                   ? (cl[disp] > mH || cl[f] > mH)
+                                   : (cl[disp] > hi[f + 2]);
+                  if(!dispBreak) continue;
+
+                  bool inv = false;
+                  for(int j = f - 1; j >= 1; j--)
+                     if(lo[j] < mL) { inv = true; break; }
+                  if(inv) continue;
+
+                  gPendingFvgOk  = true;
+                  gPendingFvgDir = 1;
+                  gPendingFvgT0  = tm[f + 2];
+                  gPendingFvgHi  = zU;
+                  gPendingFvgLo  = zL;
+                  gPendingFvgCE  = ce;
+                  break;
+               }
+            }
+            if(gPendingFvgOk) break;
+         }
+
+         // Pending Bearish FVG M5
+         if(InpEnableSell && cl[disp] < op[disp] && lo[f + 2] > hi[f]
+            && ((lo[f + 2] - hi[f]) * gInvPoint >= InpMinFvgPoints))
+         {
+            double zL = hi[f], zU = lo[f + 2], ce = (zU + zL) * 0.5;
+            bool touched = false;
+            for(int j = f - 1; j >= 1; j--)
+               if(hi[j] >= ce) { touched = true; break; }
+            if(!touched)
+            {
+               for(int mOff = 0; mOff <= InpManipValidAmdBars; mOff++)
+               {
+                  int mShift = amdAtFvg + mOff;
+                  datetime mTime = iTime(_Symbol, InpAmdTF, mShift);
+                  if(mTime <= 0) continue;
+                  datetime mCloseTime = mTime + amdSec;
+                  if(mCloseTime > fvgCloseTime || mCloseTime > tm[0] || mTime > tm[disp]) continue;
+
+                  double mH = 0.0, mL = 0.0, mC = 0.0, aH = 0.0, aL = 0.0, rH = 0.0, rL = 0.0;
+                  if(!GetAmdManipulationAtShift(mShift, false, mH, mL, mC, mTime, aH, aL, rH, rL))
+                     continue;
+                  bool dispBreak = (tm[disp] >= mCloseTime)
+                                   ? (cl[disp] < mL || cl[f] < mL)
+                                   : (cl[disp] < lo[f + 2]);
+                  if(!dispBreak) continue;
+
+                  bool inv = false;
+                  for(int j = f - 1; j >= 1; j--)
+                     if(hi[j] > mH) { inv = true; break; }
+                  if(inv) continue;
+
+                  gPendingFvgOk  = true;
+                  gPendingFvgDir = -1;
+                  gPendingFvgT0  = tm[f + 2];
+                  gPendingFvgHi  = zU;
+                  gPendingFvgLo  = zL;
+                  gPendingFvgCE  = ce;
+                  break;
+               }
+            }
+            if(gPendingFvgOk) break;
+         }
+      }
+   }
+
+   // Set live phase (manipulasi dicek pada InpAmdTF shift 1 dan 0)
+   bool manipBull = false, manipBear = false;
+   if(amdBars > 2 && gCurAccHigh > gCurAccLow)
+   {
+      double swLo = MathMin(gCurAccLow,  (gCurRngLow  > 0.0 ? gCurRngLow  : gCurAccLow));
+      double swHi = MathMax(gCurAccHigh, (gCurRngHigh > 0.0 ? gCurRngHigh : gCurAccHigh));
+      double aLo1 = iLow(_Symbol,   InpAmdTF, 1), aHi1 = iHigh(_Symbol,  InpAmdTF, 1), aCl1 = iClose(_Symbol, InpAmdTF, 1);
+      double aLo0 = iLow(_Symbol,   InpAmdTF, 0), aHi0 = iHigh(_Symbol,  InpAmdTF, 0), aCl0 = iClose(_Symbol, InpAmdTF, 0);
+      manipBull = (aLo1 < swLo && aCl1 > swLo) || (aLo0 < swLo && aCl0 > swLo);
+      manipBear = (aHi1 > swHi && aCl1 < swHi) || (aHi0 > swHi && aCl0 < swHi);
+   }
+
+   if(gLastSigDir == 1 && gLastSigTime == tm[1])       gLivePhase = PHASE_DIST_BUY;
+   else if(gLastSigDir == -1 && gLastSigTime == tm[1]) gLivePhase = PHASE_DIST_SELL;
+   else if(gPendingFvgOk && gPendingFvgDir == 1)       gLivePhase = PHASE_FVG_WAIT_BUY;
+   else if(gPendingFvgOk && gPendingFvgDir == -1)      gLivePhase = PHASE_FVG_WAIT_SELL;
+   else if(manipBull && !manipBear)                    gLivePhase = PHASE_MANIP_BUY;
+   else if(manipBear && !manipBull)                    gLivePhase = PHASE_MANIP_SELL;
+   else                                                gLivePhase = PHASE_ACCUMULATION;
+
+   DrawRangeLevels(gCurRngHigh, gCurRngLow);
+   DrawAccumulationBox(gCurAccStart, gCurAccEnd, gCurAccHigh, gCurAccLow);
+
+   if(gPendingFvgOk)
+      DrawFvgZone(gPendingFvgT0, tm[0], gPendingFvgHi, gPendingFvgLo, (gPendingFvgDir == 1));
+   else if(gLastSigDir != 0 && gLastFvgStart != 0 && gLastFvgHi > gLastFvgLo)
+      DrawFvgZone(gLastFvgStart, gLastSigTime, gLastFvgHi, gLastFvgLo, (gLastSigDir == 1));
+}
+
+//+------------------------------------------------------------------+
+//| Helper Posisi, Lot & Batas Rugi Harian                           |
+//+------------------------------------------------------------------+
+int CountPositions(int dir)
+{
+   int count = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong tk = PositionGetTicket(i);
+      if(tk == 0) continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
+      if((ulong)PositionGetInteger(POSITION_MAGIC) != InpMagicNumber) continue;
+      long type = PositionGetInteger(POSITION_TYPE);
+      if(dir == 0 || (dir == 1 && type == POSITION_TYPE_BUY) || (dir == -1 && type == POSITION_TYPE_SELL))
+         count++;
+   }
+   return count;
+}
+
+void CloseOppositePositions(int dir)
+{
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong tk = PositionGetTicket(i);
+      if(tk == 0) continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
+      if((ulong)PositionGetInteger(POSITION_MAGIC) != InpMagicNumber) continue;
+      long type = PositionGetInteger(POSITION_TYPE);
+      if((dir == 1 && type == POSITION_TYPE_SELL) || (dir == -1 && type == POSITION_TYPE_BUY))
+         gTrade.PositionClose(tk);
+   }
+}
+
+double GetManagedFloatingPL()
+{
+   double sum = 0.0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong tk = PositionGetTicket(i);
+      if(tk == 0) continue;
+      if((ulong)PositionGetInteger(POSITION_MAGIC) != InpMagicNumber) continue;
+      sum += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
+   }
+   return sum;
+}
+
+double GetTodayClosedPL()
+{
+   datetime now = TimeCurrent();
+   datetime dayStart = now - (now % 86400);
+   if(!HistorySelect(dayStart, now + 60)) return 0.0;
+
+   double sum = 0.0;
+   int total = HistoryDealsTotal();
+   for(int i = 0; i < total; i++)
+   {
+      ulong d = HistoryDealGetTicket(i);
+      if(d == 0) continue;
+      if((ulong)HistoryDealGetInteger(d, DEAL_MAGIC) != InpMagicNumber) continue;
+      long entry = HistoryDealGetInteger(d, DEAL_ENTRY);
+      if(entry != DEAL_ENTRY_OUT && entry != DEAL_ENTRY_INOUT && entry != DEAL_ENTRY_OUT_BY) continue;
+
+      sum += HistoryDealGetDouble(d, DEAL_PROFIT)
+           + HistoryDealGetDouble(d, DEAL_SWAP)
+           + HistoryDealGetDouble(d, DEAL_COMMISSION)
+           + HistoryDealGetDouble(d, DEAL_FEE);
+   }
+   return sum;
+}
+
+double CalculateLot(double slDist)
+{
+   if(InpLotMode == AMD_LOT_FIXED)
+      return NormalizeLot(InpFixedLot);
+
+   double bal       = AccountInfoDouble(ACCOUNT_BALANCE);
+   double tickSize  = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   double tickValue = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+   if(bal <= 0.0 || tickSize <= 0.0 || tickValue <= 0.0 || slDist <= 0.0)
+      return NormalizeLot(gMinLot);
+
+   double perLot = (slDist / tickSize) * tickValue;
+   if(perLot <= 0.0) return NormalizeLot(gMinLot);
+   return NormalizeLot((bal * InpRiskPct / 100.0) / perLot);
+}
+
+//+------------------------------------------------------------------+
+//| Eksekusi Order Otomatis                                          |
+//+------------------------------------------------------------------+
+void ExecuteSignal(const FvgSignalEval &ev)
+{
+   if(!InpAutoTrade) { gLastStatus = "Sinyal valid (AutoTrade OFF)"; return; }
+   if(!gIsTester && (!TerminalInfoInteger(TERMINAL_CONNECTED) || !TerminalInfoInteger(TERMINAL_TRADE_ALLOWED)))
+   {
+      gLastStatus = "Blok: Algo Trading OFF!";
+      return;
+   }
+   if(!MQLInfoInteger(MQL_TRADE_ALLOWED)) { gLastStatus = "Blok: Trade tidak diizinkan"; return; }
+
+   if(InpDailyMaxLossPct > 0.0)
+   {
+      double closedPL = GetTodayClosedPL();
+      double startBal = AccountInfoDouble(ACCOUNT_BALANCE) - closedPL;
+      double dayPL    = closedPL + GetManagedFloatingPL();
+      if(startBal > 0.0 && dayPL <= -startBal * (InpDailyMaxLossPct / 100.0))
+      {
+         gLastStatus = StringFormat("STOP HARIAN (%.2f)", dayPL);
+         return;
+      }
+   }
+
+   if(InpCloseOnOpposite) CloseOppositePositions(ev.dir);
+   if(CountPositions(ev.dir) >= InpMaxPositions) { gLastStatus = "Blok: Posisi searah penuh"; return; }
+
+   MqlTick tick;
+   if(!SymbolInfoTick(_Symbol, tick)) return;
+
+   int sprPts = (int)MathRound((tick.ask - tick.bid) * gInvPoint);
+   if(InpMaxSpreadPts > 0 && sprPts > InpMaxSpreadPts)
+   {
+      gLastStatus = StringFormat("Blok: Spread %dp > %dp", sprPts, InpMaxSpreadPts);
+      return;
+   }
+
+   bool   isBuy  = (ev.dir == 1);
+   double price  = isBuy ? tick.ask : tick.bid;
+   double buffer = InpSLBufferPoints * gPoint;
+   double sl     = isBuy ? (ev.manipLow - buffer) : (ev.manipHigh + buffer);
+   double risk   = isBuy ? (price - sl) : (sl - price);
+   if(risk <= 0.0) { gLastStatus = "Blok: Jarak SL tidak valid"; return; }
+   if(InpMinSlPoints > 0 && risk * gInvPoint < InpMinSlPoints)
+   {
+      gLastStatus = StringFormat("Skip: SL %.0fp < Min %dp", risk * gInvPoint, InpMinSlPoints);
+      return;
+   }
+
+   double minStop = (double)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL) * gPoint;
+   if(risk < minStop)
+   {
+      risk = minStop + 10.0 * gPoint;
+      sl   = isBuy ? (price - risk) : (price + risk);
+   }
+
+   double tp  = isBuy ? (price + risk * InpRiskReward) : (price - risk * InpRiskReward);
+   sl = NormalizeDouble(sl, gDigits);
+   tp = NormalizeDouble(tp, gDigits);
+
+   double lot = CalculateLot(risk);
+
+   if(InpMaxSlBalancePct > 0.0)
+   {
+      double tickSize  = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+      double tickValue = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+      double riskMoney = (tickSize > 0.0) ? (risk / tickSize) * tickValue * lot : 0.0;
+      if(riskMoney > AccountInfoDouble(ACCOUNT_BALANCE) * InpMaxSlBalancePct / 100.0)
+      {
+         gLastStatus = StringFormat("Skip: Risiko %.1f%% > %.1f%%",
+                                    (riskMoney / AccountInfoDouble(ACCOUNT_BALANCE)) * 100.0,
+                                    InpMaxSlBalancePct);
+         return;
+      }
+   }
+
+   double margin = 0.0;
+   if(OrderCalcMargin(isBuy ? ORDER_TYPE_BUY : ORDER_TYPE_SELL, _Symbol, lot, price, margin)
+      && margin > AccountInfoDouble(ACCOUNT_MARGIN_FREE))
+   {
+      gLastStatus = "Blok: Free Margin tidak cukup";
+      return;
+   }
+
+   bool ok = isBuy ? gTrade.Buy(lot, _Symbol, price, sl, tp, InpTradeComment)
+                   : gTrade.Sell(lot, _Symbol, price, sl, tp, InpTradeComment);
+   if(!ok)
+   {
+      gLastStatus = StringFormat("Order gagal (%u)", gTrade.ResultRetcode());
+      PrintFormat("AMD %s/%s/%s %s gagal | retcode=%u | %s",
+                  FormatTfShort(InpRangeTF), FormatTfShort(InpAmdTF), FormatTfShort(_Period),
+                  isBuy ? "BUY" : "SELL",
+                  gTrade.ResultRetcode(), gTrade.ResultRetcodeDescription());
+      return;
+   }
+
+   gLastEntry  = price;
+   gLastSL     = sl;
+   gLastTP     = tp;
+   gLastStatus = StringFormat("%s CE %.2fL @ %.*f", isBuy ? "BUY" : "SELL", lot, gDigits, price);
+   DrawTradeLevels(ev.sigTime, price, sl, tp, isBuy);
+
+   PrintFormat("AMD %s/%s/%s ENTRY %s | Lot=%.2f | Price=%.*f | SL=%.*f (%.0fp) | TP=%.*f | CE=%.*f",
+               FormatTfShort(InpRangeTF), FormatTfShort(InpAmdTF), FormatTfShort(_Period),
+               isBuy ? "BUY" : "SELL",
+               lot, gDigits, price, gDigits, sl, risk * gInvPoint, gDigits, tp, gDigits, ev.cePrice);
+}
+
+//+------------------------------------------------------------------+
+//| Scan Panah Histori di OnInit (Live / Visual Mode)                |
+//+------------------------------------------------------------------+
+void ScanHistoricalSignals()
+{
+   if(!gVisualOk || InpHistoryScanBars <= 0) return;
+
+   int avail = iBars(_Symbol, _Period);
+   int need  = MathMin(avail - 1, InpHistoryScanBars + InpMaxBarsToRetest + 10);
+   if(need <= InpMaxBarsToRetest + 5) return;
+
+   datetime tm[];
+   double op[], hi[], lo[], cl[];
+   ArraySetAsSeries(tm, true);
+   ArraySetAsSeries(op, true);
+   ArraySetAsSeries(hi, true);
+   ArraySetAsSeries(lo, true);
+   ArraySetAsSeries(cl, true);
+   if(CopyTime(_Symbol,  _Period, 0, need, tm) < need) return;
+   if(CopyOpen(_Symbol,  _Period, 0, need, op) < need) return;
+   if(CopyHigh(_Symbol,  _Period, 0, need, hi) < need) return;
+   if(CopyLow(_Symbol,   _Period, 0, need, lo) < need) return;
+   if(CopyClose(_Symbol, _Period, 0, need, cl) < need) return;
+
+   double atrBuf[];
+   ArraySetAsSeries(atrBuf, true);
+   bool hasAtr = (CopyBuffer(hAtr, 0, 0, need, atrBuf) == need);
+
+   int start = MathMin(InpHistoryScanBars, need - InpMaxBarsToRetest - 5);
+   for(int i = start; i >= 1; i--)
+   {
+      double atr = (hasAtr && atrBuf[i] > 0.0 && atrBuf[i] != EMPTY_VALUE) ? atrBuf[i] : gLiveAtr;
+      FvgSignalEval ev;
+      if(!EvaluateSignalAtIndex(i, need, tm, op, hi, lo, cl, atr, ev) || ev.dir == 0) continue;
+
+      bool isBuy = (ev.dir == 1);
+      double arrowPx = isBuy ? (lo[i] - InpArrowOffsetPoints * gPoint)
+                             : (hi[i] + InpArrowOffsetPoints * gPoint);
+      DrawSignalArrow(ev.sigTime, arrowPx, isBuy);
+
+      gLastSigDir    = ev.dir;
+      gLastSigTime   = ev.sigTime;
+      gLastFvgStart  = ev.fvgStartTime;
+      gLastEntry     = ev.entry;
+      gLastSL        = ev.sl;
+      gLastTP        = ev.tp;
+      gLastFvgHi     = ev.zoneUpper;
+      gLastFvgLo     = ev.zoneLower;
+      gLastFvgCE     = ev.cePrice;
+      gLastBodyRatio = ev.bodyRatio;
+   }
+
+   if(gLastSigDir != 0)
+   {
+      DrawTradeLevels(gLastSigTime, gLastEntry, gLastSL, gLastTP, (gLastSigDir == 1));
+      if(gLastFvgStart != 0 && gLastFvgHi > gLastFvgLo)
+         DrawFvgZone(gLastFvgStart, gLastSigTime, gLastFvgHi, gLastFvgLo, (gLastSigDir == 1));
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Proses Bar Baru Tertutup (shift = 1, Non-Repaint)                |
+//+------------------------------------------------------------------+
+void ProcessClosedBar()
+{
+   RefreshHtfDisplay();
+
+   int need = InpMaxBarsToRetest + 10;
+   if(iBars(_Symbol, _Period) < need) return;
+
+   datetime tm[];
+   double op[], hi[], lo[], cl[];
+   ArraySetAsSeries(tm, true);
+   ArraySetAsSeries(op, true);
+   ArraySetAsSeries(hi, true);
+   ArraySetAsSeries(lo, true);
+   ArraySetAsSeries(cl, true);
+   if(CopyTime(_Symbol,  _Period, 0, need, tm) < need) return;
+   if(CopyOpen(_Symbol,  _Period, 0, need, op) < need) return;
+   if(CopyHigh(_Symbol,  _Period, 0, need, hi) < need) return;
+   if(CopyLow(_Symbol,   _Period, 0, need, lo) < need) return;
+   if(CopyClose(_Symbol, _Period, 0, need, cl) < need) return;
+
+   double atrBuf[1];
+   double atr = gLiveAtr;
+   if(CopyBuffer(hAtr, 0, 1, 1, atrBuf) == 1 && atrBuf[0] > 0.0 && atrBuf[0] != EMPTY_VALUE)
+   {
+      atr = atrBuf[0];
+      gLiveAtr = atr;
+   }
+
+   double cRange = MathMax(gPoint, hi[1] - lo[1]);
+   gLastBodyRatio = MathAbs(cl[1] - op[1]) / cRange;
+
+   FvgSignalEval ev;
+   if(EvaluateSignalAtIndex(1, need, tm, op, hi, lo, cl, atr, ev) && ev.dir != 0)
+   {
+      bool isBuy = (ev.dir == 1);
+      gLastSigDir   = ev.dir;
+      gLastSigTime  = ev.sigTime;
+      gLastFvgStart = ev.fvgStartTime;
+      gLastEntry    = ev.entry;
+      gLastSL       = ev.sl;
+      gLastTP       = ev.tp;
+      gLastFvgHi    = ev.zoneUpper;
+      gLastFvgLo    = ev.zoneLower;
+      gLastFvgCE    = ev.cePrice;
+
+      double arrowPx = isBuy ? (lo[1] - InpArrowOffsetPoints * gPoint)
+                             : (hi[1] + InpArrowOffsetPoints * gPoint);
+      DrawSignalArrow(ev.sigTime, arrowPx, isBuy);
+      DrawTradeLevels(ev.sigTime, ev.entry, ev.sl, ev.tp, isBuy);
+      if(ev.fvgStartTime != 0 && ev.zoneUpper > ev.zoneLower)
+         DrawFvgZone(ev.fvgStartTime, ev.sigTime, ev.zoneUpper, ev.zoneLower, isBuy);
+
+      if(!gIsTester && InpEnableAlerts)
+      {
+         string mtfTag = FormatTfShort(InpRangeTF) + "/" + FormatTfShort(InpAmdTF) + "/" + FormatTfShort(_Period);
+         string modeTag = (InpEntryMode == ENTRY_FVG_CE_STRICT)
+                          ? ("AMD " + mtfTag + " FVG CE")
+                          : ("AMD " + mtfTag);
+         string msg = StringFormat("%s | %s %s | Entry: %.*f | SL: %.*f | TP: %.*f | RR 1:%.1f",
+                                   _Symbol, modeTag, (isBuy ? "BUY" : "SELL"),
+                                   gDigits, ev.entry, gDigits, ev.sl, gDigits, ev.tp, InpRiskReward);
+         Alert(msg);
+         if(InpEnableSound && InpSoundFile != "")
+            PlaySound(InpSoundFile);
+      }
+
+      ExecuteSignal(ev);
+   }
+   else if(ev.rejectReason != "")
+   {
+      gLastStatus = "Filter: " + ev.rejectReason;
+   }
+   else if(!IsSessionAllowed(tm[1]))
+   {
+      gLastStatus = "Di Luar Sesi London / NY";
+   }
+   else
+   {
+      gLastStatus = (InpEntryMode == ENTRY_FVG_CE_STRICT)
+                    ? "Scan Sweep + FVG + CE 50%"
+                    : "Scan Sweep + Distribution";
+   }
+
+   if(gVisualOk)
+      UpdateLivePhaseAndZones();
+   gDashDirty = true;
+}
+
+//+------------------------------------------------------------------+
+//| Render AMD + FVG Phase Dashboard (CCanvas Panel Kiri Atas)       |
+//+------------------------------------------------------------------+
+void RenderDashboard(bool force)
+{
+   if(!gVisualOk || !InpShowDashboard)
+   {
+      if(gDashCreated)
+      {
+         gDashCanvas.Destroy();
+         ObjectDelete(0, AMD_DASH_CANVAS);
+         gDashCreated = false;
+      }
+      return;
+   }
+
+   uint nowMs = GetTickCount();
+   if(!force && !gDashDirty && (nowMs - gLastDashMs < 500))
+      return;
+   gLastDashMs = nowMs;
+   gDashDirty  = false;
+
+   if(!gDashCreated || ObjectFind(0, AMD_DASH_CANVAS) < 0)
+   {
+      ObjectDelete(0, AMD_DASH_CANVAS);
+      if(!gDashCanvas.CreateBitmapLabel(0, 0, AMD_DASH_CANVAS, 10, 22, DASH_W, DASH_H, COLOR_FORMAT_ARGB_NORMALIZE))
+         return;
+      ObjectSetInteger(0, AMD_DASH_CANVAS, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+      ObjectSetInteger(0, AMD_DASH_CANVAS, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, AMD_DASH_CANVAS, OBJPROP_ZORDER, 100);
+      gDashCreated = true;
+   }
+
+   uint cBg     = ColorToARGB(C'16,20,30', 238);
+   uint cHead   = ColorToARGB(C'26,32,46', 250);
+   uint cBorder = ColorToARGB(C'52,62,84', 255);
+   uint cBox    = ColorToARGB(C'23,29,43', 255);
+   uint cWht    = ColorToARGB(C'235,240,248', 255);
+   uint cMute   = ColorToARGB(C'140,152,174', 255);
+   uint cGrn    = ColorToARGB(C'38,196,133', 255);
+   uint cRed    = ColorToARGB(C'239,83,80', 255);
+   uint cAmb    = ColorToARGB(C'245,180,45', 255);
+   uint cBlu    = ColorToARGB(C'41,128,255', 255);
+   uint cCyn    = ColorToARGB(C'56,189,248', 255);
+
+   gDashCanvas.Erase(0);
+   gDashCanvas.FillRectangle(0, 0, DASH_W - 1, DASH_H - 1, cBg);
+   gDashCanvas.FillRectangle(0, 0, DASH_W - 1, 24, cHead);
+   gDashCanvas.Rectangle(0, 0, DASH_W - 1, DASH_H - 1, cBorder);
+
+   // Header
+   gDashCanvas.FontSet("Arial", -50, FW_BOLD);
+   gDashCanvas.TextOut(8, 12, "AMD " + FormatTfShort(InpRangeTF) + "/" + FormatTfShort(InpAmdTF) + "/" + FormatTfShort(_Period) + " v4.0", cWht, TA_LEFT | TA_VCENTER);
+   gDashCanvas.FontSet("Arial", -46, FW_BOLD);
+   gDashCanvas.TextOut(DASH_W - 8, 12, _Symbol, cCyn, TA_RIGHT | TA_VCENTER);
+
+   // Phase Block
+   string phTxt = "ACCUMULATION (Range)";
+   uint   phClr = cAmb;
+   if(gLivePhase == PHASE_MANIP_BUY)          { phTxt = "MANIPULATION (Sweep Low)";  phClr = cBlu; }
+   else if(gLivePhase == PHASE_MANIP_SELL)    { phTxt = "MANIPULATION (Sweep High)"; phClr = cRed; }
+   else if(gLivePhase == PHASE_FVG_WAIT_BUY)  { phTxt = "FVG BULL -> Tunggu CE 50%"; phClr = cGrn; }
+   else if(gLivePhase == PHASE_FVG_WAIT_SELL) { phTxt = "FVG BEAR -> Tunggu CE 50%"; phClr = cRed; }
+   else if(gLivePhase == PHASE_DIST_BUY)      { phTxt = "REJECTION -> BUY ENTRY";    phClr = cGrn; }
+   else if(gLivePhase == PHASE_DIST_SELL)     { phTxt = "REJECTION -> SELL ENTRY";   phClr = cRed; }
+
+   gDashCanvas.FillRectangle(7, 30, DASH_W - 7, 74, cBox);
+   gDashCanvas.Rectangle(7, 30, DASH_W - 7, 74, cBorder);
+   gDashCanvas.FontSet("Arial", -42, FW_NORMAL);
+   gDashCanvas.TextOut(13, 39, "FASE AMD + FVG REAL-TIME", cMute, TA_LEFT | TA_VCENTER);
+   gDashCanvas.FontSet("Arial", -50, FW_BOLD);
+   gDashCanvas.TextOut(13, 53, phTxt, phClr, TA_LEFT | TA_VCENTER);
+
+   bool isA = (gLivePhase == PHASE_ACCUMULATION);
+   bool isM = (gLivePhase == PHASE_MANIP_BUY || gLivePhase == PHASE_MANIP_SELL);
+   bool isF = (gLivePhase == PHASE_FVG_WAIT_BUY || gLivePhase == PHASE_FVG_WAIT_SELL);
+   bool isD = (gLivePhase == PHASE_DIST_BUY || gLivePhase == PHASE_DIST_SELL);
+   gDashCanvas.FontSet("Arial", -42, FW_BOLD);
+   gDashCanvas.TextOut(13,  66, "[A]", isA ? cAmb  : cMute, TA_LEFT | TA_VCENTER);
+   gDashCanvas.TextOut(52,  66, "[M]", isM ? phClr : cMute, TA_LEFT | TA_VCENTER);
+   gDashCanvas.TextOut(92,  66, "[FVG]", isF ? phClr : cMute, TA_LEFT | TA_VCENTER);
+   gDashCanvas.TextOut(148, 66, "[D] Entry", isD ? phClr : cMute, TA_LEFT | TA_VCENTER);
+
+   // Pending / Latest FVG CE info
+   string fvgInfo = gPendingFvgOk
+                    ? StringFormat("%s CE: %.*f", (gPendingFvgDir == 1 ? "BULL" : "BEAR"), gDigits, gPendingFvgCE)
+                    : (gLastFvgCE > 0.0 ? StringFormat("Last CE: %.*f", gDigits, gLastFvgCE) : "-");
+   gDashCanvas.FontSet("Arial", -44, FW_NORMAL);
+   gDashCanvas.TextOut(9, 86, "FVG 50% CE :", cMute, TA_LEFT | TA_VCENTER);
+   gDashCanvas.FontSet("Arial", -46, FW_BOLD);
+   gDashCanvas.TextOut(DASH_W - 9, 86, fvgInfo, (gPendingFvgOk ? cAmb : cWht), TA_RIGHT | TA_VCENTER);
+
+   // Session Info
+   string sName = "", sRem = "";
+   bool   sAct  = false;
+   GetSessionInfo(TimeCurrent(), sName, sRem, sAct);
+   gDashCanvas.FontSet("Arial", -44, FW_NORMAL);
+   gDashCanvas.TextOut(9, 102, "Sesi :", cMute, TA_LEFT | TA_VCENTER);
+   gDashCanvas.FontSet("Arial", -46, FW_BOLD);
+   gDashCanvas.TextOut(DASH_W - 9, 102, sName + " (" + sRem + ")", sAct ? cGrn : cAmb, TA_RIGHT | TA_VCENTER);
+
+   // HTF Trend
+   gDashCanvas.Line(7, 114, DASH_W - 7, 114, cBorder);
+   gDashCanvas.FontSet("Arial", -44, FW_NORMAL);
+   gDashCanvas.TextOut(9, 125, "HTF:", cMute, TA_LEFT | TA_VCENTER);
+   gDashCanvas.FontSet("Arial", -46, FW_BOLD);
+   gDashCanvas.TextOut(46,  125, "H4:"  + (gTrendH4  == 1 ? "BULL" : (gTrendH4  == -1 ? "BEAR" : "FLAT")),
+                       (gTrendH4  == 1 ? cGrn : (gTrendH4  == -1 ? cRed : cAmb)), TA_LEFT | TA_VCENTER);
+   gDashCanvas.TextOut(112, 125, "H1:"  + (gTrendH1  == 1 ? "BULL" : (gTrendH1  == -1 ? "BEAR" : "FLAT")),
+                       (gTrendH1  == 1 ? cGrn : (gTrendH1  == -1 ? cRed : cAmb)), TA_LEFT | TA_VCENTER);
+   gDashCanvas.TextOut(176, 125, "15:"  + (gTrendM15 == 1 ? "BULL" : (gTrendM15 == -1 ? "BEAR" : "FLAT")),
+                       (gTrendM15 == 1 ? cGrn : (gTrendM15 == -1 ? cRed : cAmb)), TA_LEFT | TA_VCENTER);
+
+   // ATR / Body / Spread
+   MqlTick tk;
+   int spr = 0;
+   if(SymbolInfoTick(_Symbol, tk))
+      spr = (int)MathRound((tk.ask - tk.bid) * gInvPoint);
+   gDashCanvas.Line(7, 137, DASH_W - 7, 137, cBorder);
+   gDashCanvas.FontSet("Arial", -44, FW_NORMAL);
+   gDashCanvas.TextOut(9, 149, StringFormat("ATR(%d): %.0fp | Body: %.0f%% | Spr: %dp",
+                       InpAtrPeriod, gLiveAtr * gInvPoint, gLastBodyRatio * 100.0, spr), cWht, TA_LEFT | TA_VCENTER);
+   gDashCanvas.TextOut(9, 165, StringFormat("Mode: %s | 1stCE:%s",
+                       (InpEntryMode == ENTRY_FVG_CE_STRICT ? "FVG CE STRICT" : "DIRECT DIST"),
+                       (InpRequireFirstCEVisit ? "ON" : "OFF")), cCyn, TA_LEFT | TA_VCENTER);
+
+   // Range TF & Accum Ranges
+   gDashCanvas.Line(7, 177, DASH_W - 7, 177, cBorder);
+   gDashCanvas.TextOut(9, 188, FormatTfShort(InpRangeTF) + " Prev :", cMute, TA_LEFT | TA_VCENTER);
+   gDashCanvas.TextOut(DASH_W - 9, 188, StringFormat("%.*f - %.*f", gDigits, gCurRngLow, gDigits, gCurRngHigh),
+                       cCyn, TA_RIGHT | TA_VCENTER);
+   gDashCanvas.TextOut(9, 202, StringFormat("Acc %s(%d):", FormatTfShort(InpAmdTF), InpAccumulationBars), cMute, TA_LEFT | TA_VCENTER);
+   gDashCanvas.TextOut(DASH_W - 9, 202, StringFormat("%.*f - %.*f", gDigits, gCurAccLow, gDigits, gCurAccHigh),
+                       cAmb, TA_RIGHT | TA_VCENTER);
+
+   // Latest Signal Card
+   gDashCanvas.FillRectangle(7, 214, DASH_W - 7, 296, cBox);
+   gDashCanvas.Rectangle(7, 214, DASH_W - 7, 296, cBorder);
+   string sigLbl = (gLastSigDir == 1) ? "BUY" : ((gLastSigDir == -1) ? "SELL" : "WAIT");
+   uint   sigClr = (gLastSigDir == 1) ? cGrn  : ((gLastSigDir == -1) ? cRed  : cAmb);
+   gDashCanvas.FontSet("Arial", -48, FW_BOLD);
+   gDashCanvas.TextOut(13, 226, "SIGNAL: " + sigLbl, sigClr, TA_LEFT | TA_VCENTER);
+   gDashCanvas.FontSet("Arial", -44, FW_NORMAL);
+   gDashCanvas.TextOut(DASH_W - 13, 226, StringFormat("RR 1:%.1f", InpRiskReward), cWht, TA_RIGHT | TA_VCENTER);
+
+   gDashCanvas.TextOut(13, 244, "Entry :", cMute, TA_LEFT | TA_VCENTER);
+   gDashCanvas.TextOut(DASH_W - 13, 244, (gLastEntry > 0.0 ? DoubleToString(gLastEntry, gDigits) : "-"), cWht, TA_RIGHT | TA_VCENTER);
+   gDashCanvas.TextOut(13, 260, "Stop Loss :", cMute, TA_LEFT | TA_VCENTER);
+   gDashCanvas.TextOut(DASH_W - 13, 260, (gLastSL > 0.0 ? DoubleToString(gLastSL, gDigits) : "-"), cRed, TA_RIGHT | TA_VCENTER);
+   gDashCanvas.TextOut(13, 276, "Take Profit:", cMute, TA_LEFT | TA_VCENTER);
+   gDashCanvas.TextOut(DASH_W - 13, 276, (gLastTP > 0.0 ? DoubleToString(gLastTP, gDigits) : "-"), cGrn, TA_RIGHT | TA_VCENTER);
+
+   // Footer
+   gDashCanvas.FontSet("Arial", -44, FW_BOLD);
+   gDashCanvas.TextOut(9, 309, gLastStatus, cWht, TA_LEFT | TA_VCENTER);
+   gDashCanvas.FontSet("Arial", -42, FW_NORMAL);
+   gDashCanvas.TextOut(9, 323, StringFormat("Open Pos: %d | Sess:%s | Qual:%s",
+                       CountPositions(0), (InpUseSessionFilter ? "ON" : "OFF"), (InpUseQualityFilter ? "ON" : "OFF")),
+                       cMute, TA_LEFT | TA_VCENTER);
+
+   gDashCanvas.Update(true);
+}
+
+//+------------------------------------------------------------------+
+//| Initialization                                                   |
+//+------------------------------------------------------------------+
+int OnInit()
+{
+   if(InpStrictTimeframe && _Period != InpEntryTF)
+   {
+      PrintFormat("AMD MTF: Silakan pasang pada chart %s!", FormatTfShort(InpEntryTF));
+      return INIT_PARAMETERS_INCORRECT;
+   }
+   if(InpAccumulationBars < 3 || InpManipValidAmdBars < 1 || InpMaxBarsToRetest < 1 || InpRiskReward <= 0.0 ||
+      InpSLBufferPoints < 0 || InpMinSlPoints < 0 || InpMinFvgPoints < 0.0 || InpAtrPeriod < 2)
+   {
+      Print("AMD MTF: Parameter tidak valid.");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+   if(InpEnableRangeTF && PeriodSeconds(InpRangeTF) <= PeriodSeconds(InpAmdTF))
+   {
+      PrintFormat("PERINGATAN: RangeTF (%s) <= AmdTF (%s). Rekomendasi: H4 -> M15 -> M5.",
+                  FormatTfShort(InpRangeTF), FormatTfShort(InpAmdTF));
+   }
+   if(PeriodSeconds(InpAmdTF) < PeriodSeconds(_Period))
+   {
+      PrintFormat("PERINGATAN: AmdTF (%s) < Chart TF (%s). Rekomendasi: H4 -> M15 -> M5.",
+                  FormatTfShort(InpAmdTF), FormatTfShort(_Period));
+   }
+
+   hAtr = iATR(_Symbol, _Period, InpAtrPeriod);
+   if(hAtr == INVALID_HANDLE)
+   {
+      Print("AMD MTF: Gagal membuat handle ATR, err=", GetLastError());
+      return INIT_FAILED;
+   }
+
+   gIsTester = (bool)MQLInfoInteger(MQL_TESTER);
+   gVisualOk = (!gIsTester || (bool)MQLInfoInteger(MQL_VISUAL_MODE));
+   if(gVisualOk)
+   {
+      hH4Ema  = iMA(_Symbol, PERIOD_H4,  20, 0, MODE_EMA, PRICE_CLOSE);
+      hH1Ema  = iMA(_Symbol, PERIOD_H1,  20, 0, MODE_EMA, PRICE_CLOSE);
+      hM15Ema = iMA(_Symbol, PERIOD_M15, 20, 0, MODE_EMA, PRICE_CLOSE);
+   }
+
+   gPoint    = (_Point > 0.0) ? _Point : 0.01;
+   gInvPoint = 1.0 / gPoint;
+   gDigits   = _Digits;
+   gMinLot   = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   gMaxLot   = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+   gStepLot  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   if(gStepLot <= 0.0) gStepLot = 0.01;
+   gLotDigits = (gStepLot >= 1.0) ? 0 : ((gStepLot >= 0.1) ? 1 : ((gStepLot >= 0.01) ? 2 : 3));
+
+   gTrade.SetExpertMagicNumber(InpMagicNumber);
+   gTrade.SetDeviationInPoints((ulong)MathMax(0, InpSlippagePts));
+   gTrade.SetTypeFillingBySymbol(_Symbol);
+   gTrade.SetAsyncMode(false);
+
+   gLastBarTime  = iTime(_Symbol, _Period, 0);
+   gLastSigDir   = 0;
+   gLastSigTime  = 0;
+   gLastFvgStart = 0;
+   gLastEntry    = 0.0;
+   gLastSL       = 0.0;
+   gLastTP       = 0.0;
+   gLastFvgHi    = 0.0;
+   gLastFvgLo    = 0.0;
+   gLastFvgCE    = 0.0;
+   gPendingFvgOk = false;
+   gDashCreated  = false;
+   gDashDirty    = true;
+   gLastStatus   = (InpEntryMode == ENTRY_FVG_CE_STRICT)
+                   ? "Menunggu Sweep + FVG + CE 50%"
+                   : "Menunggu Sweep + Distribution";
+
+   double atrBuf[1];
+   if(CopyBuffer(hAtr, 0, 1, 1, atrBuf) == 1 && atrBuf[0] > 0.0 && atrBuf[0] != EMPTY_VALUE)
+      gLiveAtr = atrBuf[0];
+
+   RefreshHtfDisplay();
+   ScanHistoricalSignals();
+   UpdateLivePhaseAndZones();
+   RenderDashboard(true);
+
+   PrintFormat("AMD MTF EA v4.00 aktif | %s Range:%s | AMD:%s(%d) | Entry:%s | ManipWin:%d | Sess:%s | Mode:%d",
+               _Symbol, FormatTfShort(InpRangeTF), FormatTfShort(InpAmdTF), InpAccumulationBars,
+               FormatTfShort(_Period), InpManipValidAmdBars, (InpUseSessionFilter ? "ON" : "OFF"), (int)InpEntryMode);
+   return INIT_SUCCEEDED;
+}
+
+//+------------------------------------------------------------------+
+//| Deinitialization                                                 |
+//+------------------------------------------------------------------+
+void OnDeinit(const int reason)
+{
+   if(gDashCreated)
+   {
+      gDashCanvas.Destroy();
+      gDashCreated = false;
+   }
+   ObjectDelete(0, AMD_DASH_CANVAS);
+   ObjectsDeleteAll(0, AMD_PREFIX);
+   Comment("");
+
+   if(hAtr    != INVALID_HANDLE) IndicatorRelease(hAtr);
+   if(hH4Ema  != INVALID_HANDLE) IndicatorRelease(hH4Ema);
+   if(hH1Ema  != INVALID_HANDLE) IndicatorRelease(hH1Ema);
+   if(hM15Ema != INVALID_HANDLE) IndicatorRelease(hM15Ema);
+   ChartRedraw(0);
+}
+
+//+------------------------------------------------------------------+
+//| OnChartEvent: Redraw Dashboard Saat Chart Berubah                |
+//+------------------------------------------------------------------+
+void OnChartEvent(const int id, const long &lparam, const double &dparam, const string &sparam)
+{
+   if(id == CHARTEVENT_CHART_CHANGE && gVisualOk)
+   {
+      gDashDirty = true;
+      RenderDashboard(true);
+   }
+}
+
+//+------------------------------------------------------------------+
+//| OnTick: Evaluasi Sekali per Bar Baru Tertutup (Non-Repaint)      |
+//+------------------------------------------------------------------+
+void OnTick()
+{
+   datetime curBar = iTime(_Symbol, _Period, 0);
+   if(curBar == 0) return;
+
+   if(curBar != gLastBarTime)
+   {
+      gLastBarTime = curBar;
+      ProcessClosedBar();
+   }
+   else if(gVisualOk && InpShowDashboard)
+   {
+      UpdateLivePhaseAndZones();
+   }
+
+   RenderDashboard(false);
+}
+//+------------------------------------------------------------------+
