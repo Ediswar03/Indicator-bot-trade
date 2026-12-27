@@ -73,10 +73,10 @@ input double                 InpQuickProfitMoney  = 0.0;                  // Tar
 input double                 InpMinNetProfitMoney = 0.0;                  // Lantai Nominal Mata Uang Akun (0=Pakai Pts)
 input bool                   InpScaleTargetWithLot= true;                 // Skalakan Target Nominal $ Sesuai Lot
 input double                 InpAtrSnapArmMult    = 2.4;                  // Auto-ATR: Pemicu Arming Peak-Snap (x ATR)
-input double                 InpAtrSnapDropMult   = 2.5;                  // Auto-ATR: Toleransi Retrace Peak-Snap (x ATR)
+input double                 InpAtrSnapDropMult   = 0.0;                  // Auto-ATR: Toleransi Retrace Peak-Snap (x ATR)
 input int                    InpSnapArmPts        = 140;                  // Fixed: Pemicu Arming Peak-Snap (Points, jika AutoATR=false)
 input int                    InpSnapDropPts       = 55;                   // Fixed: Snap-Close Turun dari Peak (Points, jika AutoATR=false)
-input double                 InpSnapDropPct       = 50.0;                 // Snap-Close Jika Profit Turun (% dari Peak)
+input double                 InpSnapDropPct       = 0.0;                  // Snap-Close Jika Profit Turun (% dari Peak)
 input bool                   InpCloseManualPos    = true;                 // Ikut Auto-Close Posisi Manual (Magic = 0)
 input bool                   InpAutoSlManualPos   = true;                 // Auto Pasang Hard SL Awal Posisi Manual (SL = 0, saat Ikut Manual = true)
 input bool                   InpCloseOnOpposite   = true;                 // Auto-Close Saat Sinyal Berlawanan Kuat
@@ -124,7 +124,7 @@ input double                 InpBalancePerStep    = 500.0;                // Com
 input bool                   InpAutoConvertStepCurr = true;               // Compound: Konversi Otomatis Modal/Step (USD -> Mata Uang Akun)
 input bool                   InpAutoScaleLotMargin  = true;               // Margin Guard: Turunkan Lot Otomatis Jika Margin Kurang
 input double                 InpLotPerStep        = 0.01;                 // Compound: Tambahan Lot per Step
-input bool                   InpCapLotByRisk      = false;                // Compound: Batasi Lot Maks oleh % Risiko SL
+input bool                   InpCapLotByRisk      = true;                 // Compound: Batasi Lot Maks oleh % Risiko SL
 input double                 InpRiskPercent       = 1.5;                  // Risiko per Trade (% Balance)
 input double                 InpMaxSlBalancePct   = 0.0;                  // Batas Maksimal Kerugian SL (% Balance, 0 = Off)
 input int                    InpMaxOpenPositions  = 1;                    // Maks Posisi per Pair
@@ -150,7 +150,7 @@ input int                    InpBeLockPts         = 25;                   // Fix
 input int                    InpCooldownSec       = 3;                    // Jeda Setelah Close Sebelum Entry Baru (Detik)
 input int                    InpLossLockBars      = 8;                    // Kunci Arah Sama Setelah Kena SL (Bar, 0=Off)
 input bool                   InpResetWaveOnSL     = true;                 // Reset Kunci Gelombang EMA50 Jika Trade Kena SL (Tetap Ikut Jeda LossLock)
-input bool                   InpResetWaveOnOppRibbon = false;             // Reset Kunci Gelombang Jika Harga & Awan Sempat Balik di Seberang EMA50
+input bool                   InpResetWaveOnOppRibbon = true;              // Reset Kunci Gelombang Jika Harga & Awan Sempat Balik di Seberang EMA50
 input bool                   InpUseLossStreakBrake= false;                // Rem Otomatis Saat Kena Loss Beruntun (Anti-Sideways)
 input int                    InpLossStreakTrigger = 2;                    // Rem: Jumlah SL Beruntun Pemicu Jeda
 input int                    InpLossStreakBars    = 12;                   // Rem: Jeda Dasar Semua Arah (Bar, naik 2x-3x jika lanjut)
