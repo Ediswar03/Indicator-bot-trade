@@ -4,7 +4,7 @@
 //|      Multi-Confluence Scoring + OrderSendAsync (<1ms Dispatch)   |
 //+------------------------------------------------------------------+
 #property copyright "Robot Tradet - High-Accuracy Fast Scalper"
-#property version   "2.35"
+#property version   "2.36"
 #property strict
 
 #include <Canvas\Canvas.mqh>
@@ -110,6 +110,9 @@ input int                    InpChopLookbackBars  = 24;                   // Ant
 input int                    InpMaxEma50Crosses   = 3;                    // Anti-Sideways: Maks Cross EMA 50 Sebelum Blokir (0=Off)
 input int                    InpAtrPeriod         = 14;                   // ATR Period
 input double                 InpMaxChaseAtr       = 2.4;                  // Maksimal Jarak Harga dari EMA Mid (x ATR)
+input bool                   InpUseSpikeGuard     = true;                 // Anti-Spike: Blokir Entry di Pucuk Candle Lonjakan Ekstrem
+input double                 InpMaxSpikeBodyAtr   = 2.2;                  // Anti-Spike: Maks Badan Candle Sinyal (x ATR, 0=Off)
+input double                 InpMaxSpikeRangeAtr  = 3.0;                  // Anti-Spike: Maks Rentang High-Low Candle (x ATR, 0=Off)
 input bool                   InpUseTickConfirm    = false;                // Konfirmasi Momentum Tick Sebelum Entry
 input int                    InpTickConfirmCount  = 2;                    // Jumlah Tick Searah (2-8)
 input int                    InpTickConfirmWindowSec = 10;                // Batas Waktu Tunggu Konfirmasi Tick (Detik)
@@ -127,6 +130,7 @@ input double                 InpLotPerStep        = 0.01;                 // Com
 input bool                   InpCapLotByRisk      = true;                 // Compound: Batasi Lot Maks oleh % Risiko SL
 input double                 InpRiskPercent       = 1.5;                  // Risiko per Trade (% Balance)
 input double                 InpMaxSlBalancePct   = 0.0;                  // Batas Maksimal Kerugian SL (% Balance, 0 = Off)
+input double                 InpMaxEntrySlRiskPct = 15.0;                 // Anti-MC: Tolak Entry Jika Risiko 1x SL > % Saldo (0=Off)
 input int                    InpMaxOpenPositions  = 1;                    // Maks Posisi per Pair
 input bool                   InpAutoPairSlots     = true;                 // Otomatis Tambah Slot Pair Seiring Modal
 input double                 InpBalancePerPairSlot= 0.0;                  // Modal per 1 Slot Pair (0 = Auto dari Saldo Awal)
@@ -1782,6 +1786,46 @@ bool SendUltraFastEntry(bool isBuy, double atr, double ema50, const MqlTick &tic
       }
    }
 
+   // Pre-Entry Anti-MC Guard: cegah 1x SL melebihi InpMaxEntrySlRiskPct % saldo
+   if(InpUseHardSL && InpMaxEntrySlRiskPct > 0.0)
+   {
+      double balMc     = AccountInfoDouble(ACCOUNT_BALANCE);
+      double tickSzMc  = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+      double tickValMc = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE_LOSS);
+      if(tickValMc <= 0.0) tickValMc = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+
+      if(balMc > 0.0 && tickSzMc > 0.0 && tickValMc > 0.0 && lot > 0.0 && slDist > 0.0)
+      {
+         double lossPerLotMc = (slDist / tickSzMc) * tickValMc;
+         double estSlMoney   = lossPerLotMc * lot;
+         double estSlPct     = (estSlMoney / balMc) * 100.0;
+
+         if(estSlPct > InpMaxEntrySlRiskPct)
+         {
+            double maxMoneySafe = balMc * (InpMaxEntrySlRiskPct / 100.0);
+            double safeRawLot   = (lossPerLotMc > 0.0) ? (maxMoneySafe / lossPerLotMc) : 0.0;
+            double safeLot      = (gStepLot > 0.0)
+                                  ? NormalizeDouble(MathFloor((safeRawLot + 1e-12) / gStepLot) * gStepLot, gLotDigits)
+                                  : 0.0;
+
+            if(safeLot >= gMinLot && safeLot < lot)
+            {
+               PrintFormat("ANTI-MC GUARD: Lot diturunkan %.2f -> %.2f agar risiko 1x SL <= %.1f%% saldo",
+                           lot, safeLot, InpMaxEntrySlRiskPct);
+               lot = safeLot;
+            }
+            else
+            {
+               gLastBlockReason = StringFormat("Anti-MC: SL %.0f%%>%.0f%%", estSlPct, InpMaxEntrySlRiskPct);
+               gLastBlockTime   = NowTimestamp();
+               LogThrottled(StringFormat("Entry diblokir %s (Est SL=%.2f %s, Bal=%.2f %s, Lot=%.2f)",
+                            gLastBlockReason, estSlMoney, gAccCurrency, balMc, gAccCurrency, lot));
+               return false;
+            }
+         }
+      }
+   }
+
    if(slDist < minStopDist) slDist = minStopDist + (10.0 * gPoint);
    if(tpDist < minStopDist) tpDist = minStopDist + (10.0 * gPoint);
 
@@ -2231,8 +2275,11 @@ bool EvaluateMarketSignal(int shift, SignalEval &out)
       whipsawOk = (InpMaxEma50Crosses <= 0) || (e50Crosses < InpMaxEma50Crosses) || escapeBreak;
    }
 
-   bool chopOk   = erOk && whipsawOk;
-   bool noSpike  = (candleRange <= (3.2 * atr)) && (midDistAtr <= effMaxChase);
+   bool chopOk       = erOk && whipsawOk;
+   bool spikeBodyOk  = (!InpUseSpikeGuard || InpMaxSpikeBodyAtr  <= 0.0 || candleBody  <= (InpMaxSpikeBodyAtr  * atr));
+   bool spikeRangeOk = (!InpUseSpikeGuard || InpMaxSpikeRangeAtr <= 0.0 || candleRange <= (InpMaxSpikeRangeAtr * atr));
+   bool spikeGuardOk = spikeBodyOk && spikeRangeOk;
+   bool noSpike      = spikeGuardOk && (midDistAtr <= effMaxChase);
    bool adxOk    = (adx >= effMinAdx);
    bool htfBuyOk = (!InpUseHtfFilter || htfTrend == 1  || buyHtfOverride);
    bool htfSellOk= (!InpUseHtfFilter || htfTrend == -1 || sellHtfOverride);
@@ -2299,6 +2346,7 @@ bool EvaluateMarketSignal(int shift, SignalEval &out)
                        && (candleBody >= (0.30 * atr))
                        && (((h0 - c0) / candleRange) <= 0.40)
                        && buyMomentumOk
+                       && spikeGuardOk
                        && adxOk
                        && chopOk
                        && htfBuyOk
@@ -2316,6 +2364,7 @@ bool EvaluateMarketSignal(int shift, SignalEval &out)
                         && (candleBody >= (0.30 * atr))
                         && (((c0 - l0) / candleRange) <= 0.40)
                         && sellMomentumOk
+                        && spikeGuardOk
                         && adxOk
                         && chopOk
                         && htfSellOk
@@ -2342,6 +2391,8 @@ bool EvaluateMarketSignal(int shift, SignalEval &out)
             out.waitReason = StringFormat("CHOP EMA50 (%dx/%d)", e50Crosses, InpMaxEma50Crosses);
          else if(!erOk)
             out.waitReason = StringFormat("SIDEWAYS ER %.2f<%.2f", erFull, InpMinEfficiencyRatio);
+         else if(!spikeGuardOk)
+            out.waitReason = StringFormat("SPIKE GUARD (B:%.1f R:%.1f)", candleBody / atr, candleRange / atr);
          else if(gEma50WaveState == 1)
          {
             if(c0 < eSlow[0] && eFast[0] < eMid[0] && !adxOk)
@@ -2713,7 +2764,7 @@ int OnInit()
       RenderAllVisuals(true);
    }
 
-   PrintFormat("Robot Tradet v2.35 aktif pada %s (%s) | Wave:%d | AutoATR:%s | Chop:%s | Mode:%d | Step:%.0f %s (x%.2f) | Akun: %.2f %s",
+   PrintFormat("Robot Tradet v2.36 aktif pada %s (%s) | Wave:%d | AutoATR:%s | Chop:%s | Mode:%d | Step:%.0f %s (x%.2f) | Akun: %.2f %s",
                _Symbol, EnumToString(_Period), gEma50WaveState, (InpAutoAtrScale ? "ON" : "OFF"),
                (InpUseChopGuard ? "ON" : "OFF"), (int)InpProfitCloseMode,
                GetEffectiveBalancePerStep(), gAccCurrency, GetUsdToAccCurrencyRate(),
@@ -3637,7 +3688,7 @@ void RenderDashboard()
 
    // Header
    gDashCanvas.FontSet("Arial", -54, FW_BOLD);
-   gDashCanvas.TextOut(7, 10, "ROBOT TRADET 2.35", cWht, TA_LEFT | TA_VCENTER);
+   gDashCanvas.TextOut(7, 10, "ROBOT TRADET 2.36", cWht, TA_LEFT | TA_VCENTER);
 
    string modeTxt = (InpUseAsyncExec && !gIsTester) ? "ASYNC" : "SYNC";
    uint   modeClr = (InpUseAsyncExec && !gIsTester) ? cGrn : cAmb;
